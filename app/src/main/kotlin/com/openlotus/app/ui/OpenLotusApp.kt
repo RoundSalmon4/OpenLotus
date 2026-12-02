@@ -1603,6 +1603,35 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         seeded = true
     }
 
+    // Auto-resend timer frames on reconnect so configured timers reach the strip
+    // even if the user never tapped "Send to strip" while disconnected. The strip
+    // runs timers on its own clock once the frames are delivered.
+    LaunchedEffect(connected, seeded) {
+        if (connected && seeded && (onEnabled || offEnabled)) {
+            val now = Calendar.getInstance()
+            val weekday = now.get(Calendar.DAY_OF_WEEK) - 1
+            AppLog.d(
+                TAG,
+                "auto-send timers on reconnect on=$onEnabled $onHour:$onMinute w=$onWeeks " +
+                    "off=$offEnabled $offHour:$offMinute w=$offWeeks",
+            )
+            ble.send(
+                Commands.systemTime(
+                    now.get(Calendar.HOUR_OF_DAY),
+                    now.get(Calendar.MINUTE),
+                    now.get(Calendar.SECOND),
+                    weekday,
+                )
+            )
+            if (onEnabled) {
+                ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(true, onWeeks)))
+            }
+            if (offEnabled) {
+                ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1622,25 +1651,25 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         TimerEditor(
             title = "Turn on at",
             enabled = onEnabled,
-            onEnabledChange = { onEnabled = it },
+            onEnabledChange = { onEnabled = it; scope.launch { store.setTimer(on = true, enabled = it, hour = onHour, minute = onMinute, weeks = onWeeks) } },
             hour = onHour,
-            onHourChange = { onHour = it },
+            onHourChange = { onHour = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = it, minute = onMinute, weeks = onWeeks) } },
             minute = onMinute,
-            onMinuteChange = { onMinute = it },
+            onMinuteChange = { onMinute = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = it, weeks = onWeeks) } },
             weeks = onWeeks,
-            onWeeksChange = { onWeeks = it },
+            onWeeksChange = { onWeeks = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = it) } },
         )
         HorizontalDivider()
         TimerEditor(
             title = "Turn off at",
             enabled = offEnabled,
-            onEnabledChange = { offEnabled = it },
+            onEnabledChange = { offEnabled = it; scope.launch { store.setTimer(on = false, enabled = it, hour = offHour, minute = offMinute, weeks = offWeeks) } },
             hour = offHour,
-            onHourChange = { offHour = it },
+            onHourChange = { offHour = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = it, minute = offMinute, weeks = offWeeks) } },
             minute = offMinute,
-            onMinuteChange = { offMinute = it },
+            onMinuteChange = { offMinute = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = it, weeks = offWeeks) } },
             weeks = offWeeks,
-            onWeeksChange = { offWeeks = it },
+            onWeeksChange = { offWeeks = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = it) } },
         )
         Button(
             onClick = {
@@ -1661,10 +1690,6 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
                 )
                 ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
                 ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
-                scope.launch {
-                    store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = onWeeks)
-                    store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = offWeeks)
-                }
             },
             enabled = connected,
         ) {
