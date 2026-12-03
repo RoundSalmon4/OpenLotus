@@ -1,6 +1,7 @@
 package com.openlotus.app.ble
 
 import android.app.Service
+import android.app.ServiceInfo
 import android.content.Context
 import android.content.Intent
 import android.os.Binder
