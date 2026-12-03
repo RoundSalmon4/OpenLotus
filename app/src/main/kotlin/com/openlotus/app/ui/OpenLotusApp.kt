@@ -352,6 +352,7 @@ private fun ControlScreen(
     var showPresetEditor by rememberSaveable { mutableStateOf(false) }
     val presetColors = remember { mutableStateListOf<Int>() }
     var lastWheelSend by remember { mutableStateOf(0L) }
+    var lastSequenceSend by remember { mutableStateOf(0L) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -389,6 +390,21 @@ private fun ControlScreen(
     val persistSequence: () -> Unit = {
         scope.launch {
             store.setSequenceJson(sequenceToJson(sequence.map { it.color to it.dwellMs.toInt() }))
+        }
+    }
+
+    // Send the currently selected step (or first step) to the strip immediately,
+    // so every sequence edit is reflected on the lights right away. Throttled
+    // like the color wheel to avoid flooding the BLE write queue.
+    fun sendSequencePreview() {
+        if (!connected) return
+        val now = System.currentTimeMillis()
+        if (now - lastSequenceSend <= 80L) return
+        lastSequenceSend = now
+        val step = if (selected in sequence.indices) sequence[selected] else sequence.firstOrNull()
+        step?.color?.let { argb ->
+            AppLog.d(TAG, "sequence preview ${hex(argb)}")
+            sendCal(ble, argb.shr(16) and 0xFF, argb.shr(8) and 0xFF, argb and 0xFF)
         }
     }
 
@@ -580,6 +596,7 @@ private fun ControlScreen(
                             sequence.add(SequenceStep(argb, defaultDwell.toLong()))
                             selected = sequence.lastIndex
                             persistSequence()
+                            sendSequencePreview()
                         },
                 )
             }
@@ -607,6 +624,7 @@ private fun ControlScreen(
                 sequence.add(SequenceStep(argb, defaultDwell.toLong()))
                 selected = sequence.lastIndex
                 persistSequence()
+                sendSequencePreview()
             }) {
                 Text("Add current color")
             }
@@ -615,6 +633,7 @@ private fun ControlScreen(
                 sequence.add(SequenceStep(0x000000, defaultDwell.toLong()))
                 selected = sequence.lastIndex
                 persistSequence()
+                sendSequencePreview()
             }) {
                 Text("Add off")
             }
@@ -678,6 +697,7 @@ private fun ControlScreen(
                         AppLog.d(TAG, "sequence recolor $selected ${hex(argb)}")
                         sequence[selected] = sequence[selected].copy(color = argb)
                         persistSequence()
+                        sendSequencePreview()
                     }
                 },
                 enabled = selected in sequence.indices,
@@ -699,6 +719,7 @@ private fun ControlScreen(
                         sequence.removeAt(selected)
                         selected = -1
                         persistSequence()
+                        sendSequencePreview()
                     }
                 },
                 enabled = selected in sequence.indices,
@@ -711,6 +732,7 @@ private fun ControlScreen(
                 selected = -1
                 player.stop()
                 persistSequence()
+                sendSequencePreview()
             }) {
                 Text("Clear")
             }
@@ -743,6 +765,7 @@ private fun ControlScreen(
                     scope.launch { store.setDwell(defaultDwell) }
                 }
                 persistSequence()
+                sendSequencePreview()
                 if (player.playing) {
                     AppLog.d(TAG, "restart sequence from step ${player.currentIndex}")
                     player.start(scope, sequence.toList(), player.currentIndex)
@@ -1588,6 +1611,7 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     var offMinute by rememberSaveable { mutableStateOf(0) }
     var offWeeks by rememberSaveable { mutableStateOf(0) }
     var seeded by rememberSaveable { mutableStateOf(false) }
+    var lastTimerSend by remember { mutableStateOf(0L) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -1632,6 +1656,33 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         }
     }
 
+    // Send the strip's clock and both timer frames immediately when any timer
+    // value changes. Throttled like the color wheel to avoid flooding the BLE
+    // write queue during slider drags.
+    fun sendTimers() {
+        if (!connected) return
+        val now = System.currentTimeMillis()
+        if (now - lastTimerSend <= 80L) return
+        lastTimerSend = now
+        val calendar = Calendar.getInstance()
+        val weekday = calendar.get(Calendar.DAY_OF_WEEK) - 1
+        AppLog.d(TAG, "timer preview on=$onEnabled $onHour:$onMinute w=$onWeeks off=$offEnabled $offHour:$offMinute w=$offWeeks")
+        ble.send(
+            Commands.systemTime(
+                calendar.get(Calendar.HOUR_OF_DAY),
+                calendar.get(Calendar.MINUTE),
+                calendar.get(Calendar.SECOND),
+                weekday,
+            )
+        )
+        if (onEnabled) {
+            ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(true, onWeeks)))
+        }
+        if (offEnabled) {
+            ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1651,25 +1702,25 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         TimerEditor(
             title = "Turn on at",
             enabled = onEnabled,
-            onEnabledChange = { onEnabled = it; scope.launch { store.setTimer(on = true, enabled = it, hour = onHour, minute = onMinute, weeks = onWeeks) } },
+            onEnabledChange = { onEnabled = it; scope.launch { store.setTimer(on = true, enabled = it, hour = onHour, minute = onMinute, weeks = onWeeks) }; if (connected) sendTimers() },
             hour = onHour,
-            onHourChange = { onHour = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = it, minute = onMinute, weeks = onWeeks) } },
+            onHourChange = { onHour = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = it, minute = onMinute, weeks = onWeeks) }; if (connected) sendTimers() },
             minute = onMinute,
-            onMinuteChange = { onMinute = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = it, weeks = onWeeks) } },
+            onMinuteChange = { onMinute = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = it, weeks = onWeeks) }; if (connected) sendTimers() },
             weeks = onWeeks,
-            onWeeksChange = { onWeeks = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = it) } },
+            onWeeksChange = { onWeeks = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = it) }; if (connected) sendTimers() },
         )
         HorizontalDivider()
         TimerEditor(
             title = "Turn off at",
             enabled = offEnabled,
-            onEnabledChange = { offEnabled = it; scope.launch { store.setTimer(on = false, enabled = it, hour = offHour, minute = offMinute, weeks = offWeeks) } },
+            onEnabledChange = { offEnabled = it; scope.launch { store.setTimer(on = false, enabled = it, hour = offHour, minute = offMinute, weeks = offWeeks) }; if (connected) sendTimers() },
             hour = offHour,
-            onHourChange = { offHour = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = it, minute = offMinute, weeks = offWeeks) } },
+            onHourChange = { offHour = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = it, minute = offMinute, weeks = offWeeks) }; if (connected) sendTimers() },
             minute = offMinute,
-            onMinuteChange = { offMinute = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = it, weeks = offWeeks) } },
+            onMinuteChange = { offMinute = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = it, weeks = offWeeks) }; if (connected) sendTimers() },
             weeks = offWeeks,
-            onWeeksChange = { offWeeks = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = it) } },
+            onWeeksChange = { offWeeks = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = it) }; if (connected) sendTimers() },
         )
         Button(
             onClick = {
