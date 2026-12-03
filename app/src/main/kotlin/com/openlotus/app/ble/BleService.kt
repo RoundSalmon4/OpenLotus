@@ -1,7 +1,6 @@
 package com.openlotus.app.ble
 
 import android.app.Service
-import android.app.ServiceInfo
 import android.content.Context
 import android.content.Intent
 import android.os.Binder
@@ -72,16 +71,7 @@ class BleService : Service() {
      */
     private fun updateForegroundState() {
         if (bleManager.connectedDevice != null) {
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                android.app.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                0
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(SERVICE_ID, createNotification(), type)
-            } else {
-                startForeground(SERVICE_ID, createNotification())
-            }
+            startForeground(SERVICE_ID, createNotification())
         } else {
             stopForeground(true)
         }
