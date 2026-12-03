@@ -71,6 +71,13 @@ class BleManager(private val context: Context) {
     var connectedDevice by mutableStateOf<BleDevice?>(null)
         private set
 
+    /**
+     * Invoked whenever the connection state changes, so a Service wrapper can
+     * start/stop foreground mode accordingly.
+     */
+    var onConnectionStateChange: ((BleDevice?) -> Unit)? = null
+        internal set
+
     var status by mutableStateOf("Idle")
         private set
 
@@ -388,7 +395,10 @@ class BleManager(private val context: Context) {
                     AppLog.e(TAG, "cannot read device name", e)
                     BleDevice("", gatt.device.address)
                 }
-                post { connectedDevice = device }
+                post {
+                    connectedDevice = device
+                    onConnectionStateChange?.invoke(device)
+                }
                 reconnectAttempts = 0
                 updateStatus("Discovering services")
                 try {
@@ -405,7 +415,10 @@ class BleManager(private val context: Context) {
                 writeQueue.clear()
                 onWriteFinished()
                 stopKeepalive()
-                post { connectedDevice = null }
+                post {
+                    connectedDevice = null
+                    onConnectionStateChange?.invoke(null)
+                }
                 try {
                     gatt.close()
                 } catch (e: SecurityException) {
