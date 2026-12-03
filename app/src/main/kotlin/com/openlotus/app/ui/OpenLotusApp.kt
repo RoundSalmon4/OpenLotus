@@ -1,6 +1,7 @@
 ﻿package com.openlotus.app.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
@@ -77,6 +78,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.openlotus.app.ble.BleDevice
 import com.openlotus.app.ble.BleManager
+import com.openlotus.app.ble.BleService
+import com.openlotus.app.ble.BleServiceConnection
 import com.openlotus.app.color.Calibration
 import com.openlotus.app.color.ColorCal
 import com.openlotus.app.data.SettingsStore
@@ -131,11 +134,31 @@ private fun jsonToPresets(json: String): MutableList<Int> {
 fun OpenLotusApp() {
     AppLog.t(TAG, "OpenLotusApp()")
     val context = LocalContext.current
-    val ble = remember { BleManager(context) }
+    val serviceConnection = remember { BleServiceConnection() }
+    var ble by remember { mutableStateOf<BleManager?>(null) }
     val scope = rememberCoroutineScope()
     val store = remember { SettingsStore(context) }
-    val player = remember { SequencePlayer { frame -> ble.send(frame) } }
+    val player = remember { SequencePlayer { frame -> ble?.send(frame) } }
     var tab by rememberSaveable { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        context.startService(Intent(context, BleService::class.java))
+        context.bindService(
+            Intent(context, BleService::class.java),
+            serviceConnection,
+            Context.BIND_AUTO_CREATE,
+        )
+    }
+
+    LaunchedEffect(serviceConnection.binder) {
+        ble = serviceConnection.binder?.getBleManager()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            context.unbindService(serviceConnection)
+        }
+    }
 
     // One place loads the saved calibration and pushes it into ColorCal, so every
     // send and every preview, in any tab, sees the same correction.
@@ -178,7 +201,7 @@ fun OpenLotusApp() {
         }
     }
 
-    val connectedDevice = ble.connectedDevice
+    val connectedDevice = ble?.connectedDevice
     LaunchedEffect(connectedDevice) {
         if (connectedDevice != null) {
             AppLog.d(TAG, "remembering last device ${connectedDevice.address}")
@@ -186,13 +209,13 @@ fun OpenLotusApp() {
         }
     }
 
-    LaunchedEffect(permissionsGranted) {
+    LaunchedEffect(ble, permissionsGranted) {
         if (!permissionsGranted) return@LaunchedEffect
-        if (ble.connectedDevice != null) return@LaunchedEffect
+        if (ble?.connectedDevice != null) return@LaunchedEffect
         val saved = store.settingsFlow.first()
         if (saved.lastDeviceAddress.isNotBlank()) {
             AppLog.d(TAG, "auto connecting to saved ${saved.lastDeviceAddress}")
-            ble.connect(BleDevice(saved.lastDeviceName, saved.lastDeviceAddress))
+            ble?.connect(BleDevice(saved.lastDeviceName, saved.lastDeviceAddress))
         }
     }
 
@@ -201,8 +224,8 @@ fun OpenLotusApp() {
         onDispose {
             AppLog.d(TAG, "app disposed, stopping everything")
             player.stop()
-            ble.stopScan()
-            ble.disconnect()
+            ble?.stopScan()
+            ble?.disconnect()
         }
     }
 
@@ -250,12 +273,22 @@ fun OpenLotusApp() {
                 text = { Text("Calibrate", maxLines = 1) },
             )
         }
-        when (tab) {
-            0 -> DeviceScreen(ble)
-            1 -> ControlScreen(ble, player, scope, store)
-            2 -> TimerScreen(ble, scope, store)
-            3 -> LogScreen()
-            else -> CalibrateScreen(ble, scope, store)
+        if (ble == null) {
+            Text(
+                "Initializing BLE service...",
+                modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            val ble = ble!!
+            when (tab) {
+                0 -> DeviceScreen(ble)
+                1 -> ControlScreen(ble, player, scope, store)
+                2 -> TimerScreen(ble, scope, store)
+                3 -> LogScreen()
+                else -> CalibrateScreen(ble, scope, store)
+            }
         }
     }
 }
