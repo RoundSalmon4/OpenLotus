@@ -5,8 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import androidx.compose.runtime.mutableStateOf
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.openlotus.app.log.AppLog
 
@@ -24,7 +25,7 @@ private const val CHANNEL_ID = "openlotus_ble_foreground"
  */
 class BleService : Service() {
 
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val bleManager = BleManager(applicationContext).also {
         it.onConnectionStateChange = { device ->
@@ -70,7 +71,7 @@ class BleService : Service() {
      */
     private fun updateForegroundState() {
         if (bleManager.connectedDevice != null) {
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.V) {
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 android.app.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             } else {
                 0
@@ -108,7 +109,7 @@ class BleService : Service() {
  * Watches the service binder and exposes the [BleManager] once bound.
  */
 class BleServiceConnection : android.content.ServiceConnection {
-    var binder by mutableStateOf<BleService.BleBinder?>(null)
+    var binder: BleService.BleBinder? = null
         private set
 
     override fun onServiceConnected(componentName: android.content.ComponentName, service: android.os.IBinder) {

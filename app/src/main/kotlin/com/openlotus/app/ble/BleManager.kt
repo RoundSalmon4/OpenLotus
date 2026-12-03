@@ -76,7 +76,7 @@ class BleManager(private val context: Context) {
      * start/stop foreground mode accordingly.
      */
     var onConnectionStateChange: ((BleDevice?) -> Unit)? = null
-        private set
+        internal set
 
     var status by mutableStateOf("Idle")
         private set
