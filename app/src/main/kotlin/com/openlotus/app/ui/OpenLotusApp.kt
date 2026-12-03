@@ -353,7 +353,6 @@ private fun ControlScreen(
     val presetColors = remember { mutableStateListOf<Int>() }
     var lastWheelSend by remember { mutableStateOf(0L) }
     var lastSequenceSend by remember { mutableStateOf(0L) }
-    var lastTimerSend by remember { mutableStateOf(0L) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -403,36 +402,9 @@ private fun ControlScreen(
         if (now - lastSequenceSend <= 80L) return
         lastSequenceSend = now
         val step = if (selected in sequence.indices) sequence[selected] else sequence.firstOrNull()
-        step?.let { argb ->
+        step?.color?.let { argb ->
             AppLog.d(TAG, "sequence preview ${hex(argb)}")
             sendCal(ble, argb.shr(16) and 0xFF, argb.shr(8) and 0xFF, argb and 0xFF)
-        }
-    }
-
-    // Send the strip's clock and both timer frames immediately when any timer
-    // value changes. Throttled like the color wheel to avoid flooding the BLE
-    // write queue during slider drags.
-    fun sendTimers() {
-        if (!connected) return
-        val now = System.currentTimeMillis()
-        if (now - lastTimerSend <= 80L) return
-        lastTimerSend = now
-        val calendar = Calendar.getInstance()
-        val weekday = calendar.get(Calendar.DAY_OF_WEEK) - 1
-        AppLog.d(TAG, "timer preview on=$onEnabled $onHour:$onMinute w=$onWeeks off=$offEnabled $offHour:$offMinute w=$offWeeks")
-        ble.send(
-            Commands.systemTime(
-                calendar.get(Calendar.HOUR_OF_DAY),
-                calendar.get(Calendar.MINUTE),
-                calendar.get(Calendar.SECOND),
-                weekday,
-            )
-        )
-        if (onEnabled) {
-            ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(true, onWeeks)))
-        }
-        if (offEnabled) {
-            ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
         }
     }
 
@@ -1639,6 +1611,7 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     var offMinute by rememberSaveable { mutableStateOf(0) }
     var offWeeks by rememberSaveable { mutableStateOf(0) }
     var seeded by rememberSaveable { mutableStateOf(false) }
+    var lastTimerSend by remember { mutableStateOf(0L) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -1680,6 +1653,33 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
             if (offEnabled) {
                 ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
             }
+        }
+    }
+
+    // Send the strip's clock and both timer frames immediately when any timer
+    // value changes. Throttled like the color wheel to avoid flooding the BLE
+    // write queue during slider drags.
+    fun sendTimers() {
+        if (!connected) return
+        val now = System.currentTimeMillis()
+        if (now - lastTimerSend <= 80L) return
+        lastTimerSend = now
+        val calendar = Calendar.getInstance()
+        val weekday = calendar.get(Calendar.DAY_OF_WEEK) - 1
+        AppLog.d(TAG, "timer preview on=$onEnabled $onHour:$onMinute w=$onWeeks off=$offEnabled $offHour:$offMinute w=$offWeeks")
+        ble.send(
+            Commands.systemTime(
+                calendar.get(Calendar.HOUR_OF_DAY),
+                calendar.get(Calendar.MINUTE),
+                calendar.get(Calendar.SECOND),
+                weekday,
+            )
+        )
+        if (onEnabled) {
+            ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(true, onWeeks)))
+        }
+        if (offEnabled) {
+            ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
         }
     }
 
