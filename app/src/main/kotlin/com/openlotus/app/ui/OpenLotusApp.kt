@@ -345,6 +345,8 @@ private fun ControlScreen(
     val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
     var powerOn by rememberSaveable { mutableStateOf(false) }
     var seeded by rememberSaveable { mutableStateOf(false) }
+    var savedIndex by rememberSaveable { mutableStateOf(-1) }
+    var wasPlaying by rememberSaveable { mutableStateOf(false) }
     var showWheel by rememberSaveable { mutableStateOf(false) }
     var wheelForStep by rememberSaveable { mutableStateOf(-1) }
     var showPresetEditor by rememberSaveable { mutableStateOf(false) }
@@ -368,6 +370,20 @@ private fun ControlScreen(
         presetColors.clear()
         presetColors.addAll(jsonToPresets(loaded.presetColors))
         seeded = true
+    }
+
+    // Pause the sequence when the link drops so step state freezes instead of
+    // advancing on dropped writes. Resume on reconnect if it was playing.
+    LaunchedEffect(connected) {
+        if (!connected) {
+            wasPlaying = player.playing
+            savedIndex = player.currentIndex
+            player.stop()
+        } else if (wasPlaying && sequence.isNotEmpty() && savedIndex >= 0) {
+            player.start(scope, sequence.toList(), savedIndex)
+            wasPlaying = false
+            savedIndex = -1
+        }
     }
 
     val persistSequence: () -> Unit = {
