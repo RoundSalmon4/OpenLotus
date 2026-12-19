@@ -89,6 +89,8 @@ import com.openlotus.protocol.Frame
 import com.openlotus.protocol.LightMode
 import com.openlotus.protocol.Mode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -138,7 +140,11 @@ fun OpenLotusApp() {
     var ble by remember { mutableStateOf<BleManager?>(null) }
     val scope = rememberCoroutineScope()
     val store = remember { SettingsStore(context) }
-    val player = remember { SequencePlayer { frame -> ble?.send(frame) } }
+    val player = remember {
+        SequencePlayer { frame -> ble?.send(frame) }.apply {
+            isConnected = { ble?.connectedDevice != null }
+        }
+    }
     var tab by rememberSaveable { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
@@ -209,6 +215,34 @@ fun OpenLotusApp() {
         }
     }
 
+    // Resend the strip clock and any enabled timers on every reconnect, from app
+    // scope so it does not depend on which tab happens to be composed.
+    LaunchedEffect(connectedDevice) {
+        val manager = ble ?: return@LaunchedEffect
+        if (connectedDevice == null) return@LaunchedEffect
+        val s = store.settingsFlow.first()
+        if (!s.timerOnEnabled && !s.timerOffEnabled) return@LaunchedEffect
+        val now = Calendar.getInstance()
+        AppLog.d(
+            TAG,
+            "reconnect resend timers on=${s.timerOnEnabled} off=${s.timerOffEnabled}",
+        )
+        manager.send(
+            Commands.systemTime(
+                now.get(Calendar.HOUR_OF_DAY),
+                now.get(Calendar.MINUTE),
+                now.get(Calendar.SECOND),
+                now.get(Calendar.DAY_OF_WEEK) - 1,
+            )
+        )
+        if (s.timerOnEnabled) {
+            manager.send(Commands.schedule(s.timerOnHour, s.timerOnMinute, 0, 0, weeksWithEnable(true, s.timerOnWeeks)))
+        }
+        if (s.timerOffEnabled) {
+            manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(false, s.timerOffWeeks)))
+        }
+    }
+
     LaunchedEffect(ble, permissionsGranted) {
         if (!permissionsGranted) return@LaunchedEffect
         if (ble?.connectedDevice != null) return@LaunchedEffect
@@ -222,10 +256,11 @@ fun OpenLotusApp() {
     DisposableEffect(Unit) {
         AppLog.d(TAG, "app composed")
         onDispose {
-            AppLog.d(TAG, "app disposed, stopping everything")
+            // The BLE link belongs to the foreground service now. Only stop what
+            // this composable owns, so a disposed UI does not tear down timers.
+            AppLog.d(TAG, "app disposed, stopping player and scan")
             player.stop()
             ble?.stopScan()
-            ble?.disconnect()
         }
     }
 
@@ -378,14 +413,12 @@ private fun ControlScreen(
     val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
     var powerOn by rememberSaveable { mutableStateOf(false) }
     var seeded by rememberSaveable { mutableStateOf(false) }
-    var savedIndex by rememberSaveable { mutableStateOf(-1) }
-    var wasPlaying by rememberSaveable { mutableStateOf(false) }
     var showWheel by rememberSaveable { mutableStateOf(false) }
     var wheelForStep by rememberSaveable { mutableStateOf(-1) }
     var showPresetEditor by rememberSaveable { mutableStateOf(false) }
     val presetColors = remember { mutableStateListOf<Int>() }
     var lastWheelSend by remember { mutableStateOf(0L) }
-    var lastSequenceSend by remember { mutableStateOf(0L) }
+    var previewJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -406,19 +439,8 @@ private fun ControlScreen(
         seeded = true
     }
 
-    // Pause the sequence when the link drops so step state freezes instead of
-    // advancing on dropped writes. Resume on reconnect if it was playing.
-    LaunchedEffect(connected) {
-        if (!connected) {
-            wasPlaying = player.playing
-            savedIndex = player.currentIndex
-            player.stop()
-        } else if (wasPlaying && sequence.isNotEmpty() && savedIndex >= 0) {
-            player.start(scope, sequence.toList(), savedIndex)
-            wasPlaying = false
-            savedIndex = -1
-        }
-    }
+    // The sequence player freezes on its own while the link is down (see
+    // SequencePlayer.isConnected), so no per-tab pause/resume is needed here.
 
     val persistSequence: () -> Unit = {
         scope.launch {
@@ -426,18 +448,18 @@ private fun ControlScreen(
         }
     }
 
-    // Send the currently selected step (or first step) to the strip immediately,
-    // so every sequence edit is reflected on the lights right away. Throttled
-    // like the color wheel to avoid flooding the BLE write queue.
+    // Send the touched step shortly after the last edit. Debounced rather than
+    // throttled so the final value always reaches the strip, not a mid-drag one.
     fun sendSequencePreview() {
         if (!connected) return
-        val now = System.currentTimeMillis()
-        if (now - lastSequenceSend <= 80L) return
-        lastSequenceSend = now
-        val step = if (selected in sequence.indices) sequence[selected] else sequence.firstOrNull()
-        step?.color?.let { argb ->
-            AppLog.d(TAG, "sequence preview ${hex(argb)}")
-            sendCal(ble, argb.shr(16) and 0xFF, argb.shr(8) and 0xFF, argb and 0xFF)
+        previewJob?.cancel()
+        previewJob = scope.launch {
+            delay(80)
+            val step = if (selected in sequence.indices) sequence[selected] else sequence.firstOrNull()
+            step?.color?.let { argb ->
+                AppLog.d(TAG, "sequence preview ${hex(argb)}")
+                sendCal(ble, argb.shr(16) and 0xFF, argb.shr(8) and 0xFF, argb and 0xFF)
+            }
         }
     }
 
@@ -810,7 +832,7 @@ private fun ControlScreen(
                 AppLog.d(TAG, "sequence button, playing=${player.playing}, steps=${sequence.size}")
                 player.toggle(scope, sequence.toList(), 0)
             },
-            enabled = connected && sequence.isNotEmpty(),
+            enabled = player.playing || (connected && sequence.isNotEmpty()),
         ) {
             Text(if (player.playing) "Stop sequence" else "Start sequence")
         }
@@ -1644,7 +1666,7 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     var offMinute by rememberSaveable { mutableStateOf(0) }
     var offWeeks by rememberSaveable { mutableStateOf(0) }
     var seeded by rememberSaveable { mutableStateOf(false) }
-    var lastTimerSend by remember { mutableStateOf(0L) }
+    var timerJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -1660,23 +1682,26 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         seeded = true
     }
 
-    // Auto-resend timer frames on reconnect so configured timers reach the strip
-    // even if the user never tapped "Send to strip" while disconnected. The strip
-    // runs timers on its own clock once the frames are delivered.
-    LaunchedEffect(connected, seeded) {
-        if (connected && seeded && (onEnabled || offEnabled)) {
-            val now = Calendar.getInstance()
-            val weekday = now.get(Calendar.DAY_OF_WEEK) - 1
+    // Reconnect resend now lives in OpenLotusApp so it runs on every tab.
+
+    // Send the strip's clock and both timer frames shortly after the last change.
+    // Debounced rather than throttled so the final slider value always lands.
+    fun sendTimers() {
+        if (!connected) return
+        timerJob?.cancel()
+        timerJob = scope.launch {
+            delay(80)
+            val calendar = Calendar.getInstance()
+            val weekday = calendar.get(Calendar.DAY_OF_WEEK) - 1
             AppLog.d(
                 TAG,
-                "auto-send timers on reconnect on=$onEnabled $onHour:$onMinute w=$onWeeks " +
-                    "off=$offEnabled $offHour:$offMinute w=$offWeeks",
+                "timer preview on=$onEnabled $onHour:$onMinute w=$onWeeks off=$offEnabled $offHour:$offMinute w=$offWeeks",
             )
             ble.send(
                 Commands.systemTime(
-                    now.get(Calendar.HOUR_OF_DAY),
-                    now.get(Calendar.MINUTE),
-                    now.get(Calendar.SECOND),
+                    calendar.get(Calendar.HOUR_OF_DAY),
+                    calendar.get(Calendar.MINUTE),
+                    calendar.get(Calendar.SECOND),
                     weekday,
                 )
             )
@@ -1686,36 +1711,6 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
             if (offEnabled) {
                 ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
             }
-        }
-    }
-
-    // Send the strip's clock and both timer frames immediately when any timer
-    // value changes. Throttled like the color wheel to avoid flooding the BLE
-    // write queue during slider drags.
-    fun sendTimers() {
-        if (!connected) return
-        val now = System.currentTimeMillis()
-        if (now - lastTimerSend <= 80L) return
-        lastTimerSend = now
-        val calendar = Calendar.getInstance()
-        val weekday = calendar.get(Calendar.DAY_OF_WEEK) - 1
-        AppLog.d(
-            TAG,
-            "timer preview on=$onEnabled $onHour:$onMinute w=$onWeeks off=$offEnabled $offHour:$offMinute w=$offWeeks",
-        )
-        ble.send(
-            Commands.systemTime(
-                calendar.get(Calendar.HOUR_OF_DAY),
-                calendar.get(Calendar.MINUTE),
-                calendar.get(Calendar.SECOND),
-                weekday,
-            )
-        )
-        if (onEnabled) {
-            ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(true, onWeeks)))
-        }
-        if (offEnabled) {
-            ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
         }
     }
 

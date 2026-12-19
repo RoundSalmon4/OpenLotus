@@ -26,7 +26,15 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
 
     private companion object {
         const val TAG = "sequence"
+        const val LINK_POLL_MS = 250L
     }
+
+    /**
+     * Returns whether the link can take a frame. The loop holds its step while
+     * this is false, so a dropped link does not drift the index. Defaults to
+     * always connected so the player works without BLE and in tests.
+     */
+    var isConnected: () -> Boolean = { true }
 
     var playing by mutableStateOf(false)
         private set
@@ -52,6 +60,13 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
         job = scope.launch {
             var index = ((startIndex % steps.size) + steps.size) % steps.size
             while (isActive) {
+                // Freeze on the current step while the link is down instead of
+                // writing into a dead connection and drifting the index.
+                if (!isConnected()) {
+                    AppLog.v(TAG, "link down, holding step $index")
+                    delay(LINK_POLL_MS)
+                    continue
+                }
                 currentIndex = index
                 val step = steps[index]
                 AppLog.v(TAG, "tick $index ${hex(step.color)} for ${step.dwellMs}ms")
