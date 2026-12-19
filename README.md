@@ -42,14 +42,19 @@ mic mode only drives phone audio streaming. Laser controls are untested.
 
 ## Build
 
-CI runs the tests on every push and pull request. The debug APK is not built as
-part of that check. Run the `build-debug` workflow by hand and give it a branch,
-tag, or PR head (`refs/pull/5/head` for example), and it uploads the APK as an
-artifact. For a versioned build, run the release workflow by hand. `build` gives
-you an APK artifact, `publish` also tags vX.Y.Z and creates a GitHub release with
-the APK. The version lives in gradle/version.gradle.kts. If the repo has the
-release keystore secrets the APK is signed, otherwise it is unsigned and you sign
-it yourself before installing.
+CI runs the tests on every push and pull request through the `test` workflow.
+Nothing is built as part of that check. The APK workflows are manual:
+
+- `build debug` uploads a debug APK.
+- `build release` uploads a release APK without tagging or publishing. It needs
+  the release keystore secrets to be signed, so without them the APK is unsigned
+  and has to be signed before installing.
+- `release` creates the tag and the GitHub release. `build` only uploads the APK,
+  `publish` also tags vX.Y.Z and attaches the APK.
+
+Each APK workflow takes an optional `ref`, so you can build a pull request head
+with `refs/pull/5/head` or a branch name. Leave it empty to build the branch you
+picked when starting the run. The version lives in gradle/version.gradle.kts.
 
 Locally you need JDK 17 and the Android SDK:
 
