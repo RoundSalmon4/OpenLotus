@@ -141,10 +141,9 @@ fun OpenLotusApp() {
     val scope = rememberCoroutineScope()
     val store = remember { SettingsStore(context) }
     val player = remember {
-        SequencePlayer(
-            send = { frame -> ble?.send(frame) },
-            isConnected = { ble?.connectedDevice != null },
-        )
+        SequencePlayer { frame -> ble?.send(frame) }.apply {
+            isConnected = { ble?.connectedDevice != null }
+        }
     }
     var tab by rememberSaveable { mutableStateOf(0) }
 

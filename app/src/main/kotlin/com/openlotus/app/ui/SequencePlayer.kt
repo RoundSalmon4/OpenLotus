@@ -22,15 +22,19 @@ data class SequenceStep(val color: Int, val dwellMs: Long)
  * Frames go out through [send] so this class stays free of BLE and Android
  * graphics, which keeps it unit testable.
  */
-class SequencePlayer(
-    private val send: (ByteArray) -> Unit,
-    private val isConnected: () -> Boolean = { true },
-) {
+class SequencePlayer(private val send: (ByteArray) -> Unit) {
 
     private companion object {
         const val TAG = "sequence"
         const val LINK_POLL_MS = 250L
     }
+
+    /**
+     * Returns whether the link can take a frame. The loop holds its step while
+     * this is false, so a dropped link does not drift the index. Defaults to
+     * always connected so the player works without BLE and in tests.
+     */
+    var isConnected: () -> Boolean = { true }
 
     var playing by mutableStateOf(false)
         private set
