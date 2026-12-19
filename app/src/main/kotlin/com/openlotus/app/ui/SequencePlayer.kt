@@ -22,10 +22,14 @@ data class SequenceStep(val color: Int, val dwellMs: Long)
  * Frames go out through [send] so this class stays free of BLE and Android
  * graphics, which keeps it unit testable.
  */
-class SequencePlayer(private val send: (ByteArray) -> Unit) {
+class SequencePlayer(
+    private val send: (ByteArray) -> Unit,
+    private val isConnected: () -> Boolean = { true },
+) {
 
     private companion object {
         const val TAG = "sequence"
+        const val LINK_POLL_MS = 250L
     }
 
     var playing by mutableStateOf(false)
@@ -52,6 +56,13 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
         job = scope.launch {
             var index = ((startIndex % steps.size) + steps.size) % steps.size
             while (isActive) {
+                // Freeze on the current step while the link is down instead of
+                // writing into a dead connection and drifting the index.
+                if (!isConnected()) {
+                    AppLog.v(TAG, "link down, holding step $index")
+                    delay(LINK_POLL_MS)
+                    continue
+                }
                 currentIndex = index
                 val step = steps[index]
                 AppLog.v(TAG, "tick $index ${hex(step.color)} for ${step.dwellMs}ms")

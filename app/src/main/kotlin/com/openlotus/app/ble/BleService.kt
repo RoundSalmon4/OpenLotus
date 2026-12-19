@@ -8,6 +8,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
 import com.openlotus.app.log.AppLog
 
@@ -98,9 +101,14 @@ class BleService : Service() {
 
 /**
  * Watches the service binder and exposes the [BleManager] once bound.
+ *
+ * [binder] is backed by Compose state so a composable that reads it recomposes
+ * when the async bind completes. A plain field would leave the UI on its
+ * "initializing" branch until some unrelated state change happened to trigger
+ * a recomposition.
  */
 class BleServiceConnection : android.content.ServiceConnection {
-    var binder: BleService.BleBinder? = null
+    var binder by mutableStateOf<BleService.BleBinder?>(null)
         private set
 
     override fun onServiceConnected(componentName: android.content.ComponentName, service: android.os.IBinder) {
