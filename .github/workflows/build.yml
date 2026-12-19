@@ -1,5 +1,8 @@
 name: build
 
+# Push and pull request check: tests only. The debug APK is built on demand by
+# the build-debug workflow so a slow assemble does not gate every change.
+
 on:
   push:
     branches: [ main ]
@@ -27,12 +30,3 @@ jobs:
 
       - name: test app
         run: gradle :app:testDebugUnitTest --no-daemon
-
-      - name: assemble debug
-        run: gradle :app:assembleDebug --no-daemon
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: openlotus-debug
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
