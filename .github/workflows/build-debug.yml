@@ -1,0 +1,70 @@
+name: build-debug
+
+# Manual debug APK build for any branch or pull request head. Runs only when
+# started by hand, so the push and pull request check in build.yml stays fast.
+#
+# Examples for the ref input:
+#   main
+#   fix/service-runtime-regressions
+#   refs/pull/5/head
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or PR head to build (example: refs/pull/5/head)"
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.8.1"
+          validate-wrappers: false
+
+      - name: read version
+        id: version
+        run: |
+          MAJOR=$(grep 'appVersionMajor' gradle/version.gradle.kts | grep -oP '\d+')
+          MINOR=$(grep 'appVersionMinor' gradle/version.gradle.kts | grep -oP '\d+')
+          PATCH=$(grep 'appVersionPatch' gradle/version.gradle.kts | grep -oP '\d+')
+          echo "version=$MAJOR.$MINOR.$PATCH" >> "$GITHUB_OUTPUT"
+
+      - name: assemble debug
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: prepare apk
+        id: apk
+        env:
+          REF: ${{ inputs.ref }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          SAFE_REF=$(printf '%s' "$REF" | tr '/:' '--')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          NAME="openlotus-$VERSION-${SAFE_REF}-${SHORT_SHA}"
+          mkdir -p "$RUNNER_TEMP/apk"
+          cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/apk/${NAME}.apk"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "built $NAME from $REF at $SHORT_SHA"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: ${{ runner.temp }}/apk/*.apk
+          if-no-files-found: error
