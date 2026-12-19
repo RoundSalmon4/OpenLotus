@@ -1,19 +1,38 @@
-name: build
+name: build release
 
-# Push and pull request check: tests only. The debug APK is built on demand by
-# the build-debug workflow so a slow assemble does not gate every change.
+# Manual release APK build. Uploads an APK artifact and does not create a tag
+# or a GitHub release. Use release.yml for that.
+#
+# Signing uses the release keystore secrets when they exist. Without them the
+# APK is unsigned, so it has to be signed before installing.
 
 on:
-  push:
-    branches: [ main ]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Optional branch, tag, or refs/pull/N/head. Empty builds the branch chosen for the run."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: read version
+        id: version
+        run: |
+          MAJOR=$(grep 'appVersionMajor' gradle/version.gradle.kts | grep -oP '\d+')
+          MINOR=$(grep 'appVersionMinor' gradle/version.gradle.kts | grep -oP '\d+')
+          PATCH=$(grep 'appVersionPatch' gradle/version.gradle.kts | grep -oP '\d+')
+          echo "version=$MAJOR.$MINOR.$PATCH" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v6
         with:
@@ -30,3 +49,45 @@ jobs:
 
       - name: test app
         run: gradle :app:testDebugUnitTest --no-daemon
+
+      - name: set up release keystore
+        env:
+          RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE" ]; then
+            echo "No RELEASE_KEYSTORE secret, the build will be unsigned"
+            exit 0
+          fi
+          printf '%s' "$RELEASE_KEYSTORE" | base64 -d > release.keystore
+          echo "RELEASE_KEYSTORE_PATH=$PWD/release.keystore" >> "$GITHUB_ENV"
+          echo "RELEASE_KEYSTORE_PASSWORD=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_ALIAS=$RELEASE_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "RELEASE_KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: assemble release
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+          gradle :app:assembleRelease --no-daemon
+
+      - name: prepare apk
+        id: apk
+        env:
+          REF_LABEL: ${{ inputs.ref || github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          SAFE_REF=$(printf '%s' "$REF_LABEL" | tr '/:' '--')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          NAME="openlotus-$VERSION-release-${SAFE_REF}-${SHORT_SHA}"
+          mkdir -p "$RUNNER_TEMP/apk"
+          cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/apk/${NAME}.apk"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "built $NAME from $REF_LABEL at $SHORT_SHA"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: ${{ runner.temp }}/apk/*.apk
+          if-no-files-found: error

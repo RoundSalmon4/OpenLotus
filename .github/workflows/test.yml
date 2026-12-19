@@ -1,0 +1,31 @@
+name: test
+
+# Pull request and push check. Tests only. The APK workflows are manual so a
+# slow build never gates a pull request.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.8.1"
+          validate-wrappers: false
+
+      - name: test protocol
+        run: gradle :protocol:test --no-daemon
+
+      - name: test app
+        run: gradle :app:testDebugUnitTest --no-daemon

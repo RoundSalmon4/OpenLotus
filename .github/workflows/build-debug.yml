@@ -1,20 +1,20 @@
-name: build-debug
+name: build debug
 
 # Manual debug APK build for any branch or pull request head. Runs only when
-# started by hand, so the push and pull request check in build.yml stays fast.
+# started by hand, so the pull request check in test.yml stays fast.
 #
 # Examples for the ref input:
-#   main
-#   fix/service-runtime-regressions
 #   refs/pull/5/head
+#   fix/some-branch
+#   leave empty to build the branch chosen for the run
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch, tag, or PR head to build (example: refs/pull/5/head)"
-        required: true
-        default: main
+        description: "Optional branch, tag, or refs/pull/N/head. Empty builds the branch chosen for the run."
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref }}
 
       - uses: actions/setup-java@v6
         with:
@@ -52,16 +52,16 @@ jobs:
       - name: prepare apk
         id: apk
         env:
-          REF: ${{ inputs.ref }}
+          REF_LABEL: ${{ inputs.ref || github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          SAFE_REF=$(printf '%s' "$REF" | tr '/:' '--')
+          SAFE_REF=$(printf '%s' "$REF_LABEL" | tr '/:' '--')
           SHORT_SHA=$(git rev-parse --short HEAD)
-          NAME="openlotus-$VERSION-${SAFE_REF}-${SHORT_SHA}"
+          NAME="openlotus-$VERSION-debug-${SAFE_REF}-${SHORT_SHA}"
           mkdir -p "$RUNNER_TEMP/apk"
           cp app/build/outputs/apk/debug/*.apk "$RUNNER_TEMP/apk/${NAME}.apk"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "built $NAME from $REF at $SHORT_SHA"
+          echo "built $NAME from $REF_LABEL at $SHORT_SHA"
 
       - uses: actions/upload-artifact@v7
         with:
