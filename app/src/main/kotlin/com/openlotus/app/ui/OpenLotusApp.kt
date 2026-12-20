@@ -215,13 +215,13 @@ fun OpenLotusApp() {
         }
     }
 
-    // Resend the strip clock and any enabled timers on every reconnect, from app
-    // scope so it does not depend on which tab happens to be composed.
+    // Resend the strip clock and both timers on every reconnect, from app scope
+    // so it does not depend on which tab happens to be composed. Disabled timers
+    // are sent too, so a timer switched off in the app is cleared on the strip.
     LaunchedEffect(connectedDevice) {
         val manager = ble ?: return@LaunchedEffect
         if (connectedDevice == null) return@LaunchedEffect
         val s = store.settingsFlow.first()
-        if (!s.timerOnEnabled && !s.timerOffEnabled) return@LaunchedEffect
         val now = Calendar.getInstance()
         AppLog.d(
             TAG,
@@ -235,12 +235,8 @@ fun OpenLotusApp() {
                 now.get(Calendar.DAY_OF_WEEK) - 1,
             )
         )
-        if (s.timerOnEnabled) {
-            manager.send(Commands.schedule(s.timerOnHour, s.timerOnMinute, 0, 0, weeksWithEnable(true, s.timerOnWeeks)))
-        }
-        if (s.timerOffEnabled) {
-            manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(false, s.timerOffWeeks)))
-        }
+        manager.send(Commands.schedule(s.timerOnHour, s.timerOnMinute, 0, 0, weeksWithEnable(s.timerOnEnabled, s.timerOnWeeks)))
+        manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(s.timerOffEnabled, s.timerOffWeeks)))
     }
 
     LaunchedEffect(ble, permissionsGranted) {
@@ -854,8 +850,13 @@ private fun ControlScreen(
             },
             enabled = connected,
         ) {
-            Text("Sync clock")
+            Text("Sync strip clock")
         }
+        Text(
+            "The strip runs its own clock. Timers only fire correctly after this is set. " +
+                "Sending timers sets the clock too.",
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 
@@ -1131,6 +1132,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
     var gamma by rememberSaveable { mutableStateOf(1f) }
     var stage by rememberSaveable { mutableStateOf(0) }
     var patchIndex by rememberSaveable { mutableStateOf(0) }
+    var previewOnStrip by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var seeded by rememberSaveable { mutableStateOf(false) }
     // Track which patches the user has confirmed as matching
@@ -1202,6 +1204,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
     }
 
     fun sendTarget() {
+        if (!previewOnStrip) return
         applyCal()
         val (r, g, b) = target
         val frame = ColorCal.frame(r, g, b)
@@ -1212,6 +1215,17 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 "out=#${hex(ColorCal.packed(r, g, b))}",
         )
         if (connected) ble.send(frame)
+    }
+
+    fun restoreSavedColor() {
+        scope.launch {
+            val s = store.settingsFlow.first()
+            ColorCal.current = Calibration(s.calRedGain, s.calGreenGain, s.calBlueGain, s.calGamma)
+            if (ble.connectedDevice != null) {
+                ble.send(ColorCal.frame(s.red, s.green, s.blue))
+                AppLog.d(TAG, "cal preview off, restored color ${s.red},${s.green},${s.blue}")
+            }
+        }
     }
 
     fun nudge(scaleR: Float, scaleG: Float, scaleB: Float) {
@@ -1230,8 +1244,16 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
         sendTarget()
     }
 
-    LaunchedEffect(stage, patchIndex, connected) {
-        if (connected) sendTarget()
+    // Only push a patch to the strip while the user asked for it. Entering the
+    // tab used to send white and leave the strip white.
+    LaunchedEffect(stage, patchIndex, connected, previewOnStrip) {
+        if (connected && previewOnStrip) sendTarget()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (previewOnStrip) restoreSavedColor()
+        }
     }
 
     // Stepper labels
@@ -1343,8 +1365,24 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
         }
 
         Text(
-            "Sending ${hex(AndroidColor.rgb(target.first, target.second, target.third))} " +
-                "as ${hex(ColorCal.packed(target.first, target.second, target.third))} after correction",
+            "Preview color ${hex(AndroidColor.rgb(target.first, target.second, target.third))} " +
+                "goes to the strip as ${hex(ColorCal.packed(target.first, target.second, target.third))} after correction",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(
+            onClick = {
+                val next = !previewOnStrip
+                previewOnStrip = next
+                AppLog.d(TAG, "cal preview on strip $next")
+                if (next) sendTarget() else restoreSavedColor()
+            },
+            enabled = connected,
+        ) {
+            Text(if (previewOnStrip) "Stop showing this on the strip" else "Show this color on the strip")
+        }
+        Text(
+            "Calibration changes nothing on the strip until you show a color. " +
+                "Leaving this tab puts your saved color back.",
             style = MaterialTheme.typography.bodySmall,
         )
 
@@ -1660,13 +1698,14 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     var onEnabled by rememberSaveable { mutableStateOf(false) }
     var onHour by rememberSaveable { mutableStateOf(8) }
     var onMinute by rememberSaveable { mutableStateOf(0) }
-    var onWeeks by rememberSaveable { mutableStateOf(0) }
+    var onWeeks by rememberSaveable { mutableStateOf(0x7F) }
     var offEnabled by rememberSaveable { mutableStateOf(false) }
     var offHour by rememberSaveable { mutableStateOf(23) }
     var offMinute by rememberSaveable { mutableStateOf(0) }
-    var offWeeks by rememberSaveable { mutableStateOf(0) }
+    var offWeeks by rememberSaveable { mutableStateOf(0x7F) }
     var seeded by rememberSaveable { mutableStateOf(false) }
     var timerJob by remember { mutableStateOf<Job?>(null) }
+    var lastSentAt by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -1674,43 +1713,43 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         onEnabled = loaded.timerOnEnabled
         onHour = loaded.timerOnHour
         onMinute = loaded.timerOnMinute
-        onWeeks = loaded.timerOnWeeks
+        // An empty day set means an off timer on the strip, so show every day.
+        onWeeks = loaded.timerOnWeeks.takeIf { (it and 0x7F) != 0 } ?: 0x7F
         offEnabled = loaded.timerOffEnabled
         offHour = loaded.timerOffHour
         offMinute = loaded.timerOffMinute
-        offWeeks = loaded.timerOffWeeks
+        offWeeks = loaded.timerOffWeeks.takeIf { (it and 0x7F) != 0 } ?: 0x7F
         seeded = true
+    }
+
+    fun stampSent() {
+        val now = Calendar.getInstance()
+        lastSentAt = "%02d:%02d:%02d".format(
+            now.get(Calendar.HOUR_OF_DAY),
+            now.get(Calendar.MINUTE),
+            now.get(Calendar.SECOND),
+        )
     }
 
     // Reconnect resend now lives in OpenLotusApp so it runs on every tab.
 
-    // Send the strip's clock and both timer frames shortly after the last change.
-    // Debounced rather than throttled so the final slider value always lands.
+    // Send the timer frames shortly after the last change. Debounced rather than
+    // throttled so the final slider value always lands. The clock is only sent
+    // from the button and on reconnect, so a slider drag does not spam it.
     fun sendTimers() {
         if (!connected) return
         timerJob?.cancel()
         timerJob = scope.launch {
-            delay(80)
-            val calendar = Calendar.getInstance()
-            val weekday = calendar.get(Calendar.DAY_OF_WEEK) - 1
+            delay(120)
             AppLog.d(
                 TAG,
                 "timer preview on=$onEnabled $onHour:$onMinute w=$onWeeks off=$offEnabled $offHour:$offMinute w=$offWeeks",
             )
-            ble.send(
-                Commands.systemTime(
-                    calendar.get(Calendar.HOUR_OF_DAY),
-                    calendar.get(Calendar.MINUTE),
-                    calendar.get(Calendar.SECOND),
-                    weekday,
-                )
-            )
-            if (onEnabled) {
-                ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(true, onWeeks)))
-            }
-            if (offEnabled) {
-                ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(false, offWeeks)))
-            }
+            // Send both every time. A disabled timer must reach the strip too,
+            // otherwise toggling it off would leave the old enabled timer there.
+            ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
+            ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
+            stampSent()
         }
     }
 
@@ -1726,32 +1765,56 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         }
         Text("Timer", style = MaterialTheme.typography.titleSmall)
         Text(
-            "The strip runs these two times itself, so they still fire when the phone is away. " +
-                "Pick your days, then send once. Sending also sets the strip's clock.",
+            "The strip keeps and runs these two times itself, so they still fire when the phone is away. " +
+                "Pick your days, then send once. Sending also sets the strip's clock. " +
+                "Changing color or mode does not clear the timers. They only switch power on and off, " +
+                "they do not restore a color.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "Sync clock in the Control tab only sets the strip's time. The timer needs that time to fire.",
             style = MaterialTheme.typography.bodySmall,
         )
         TimerEditor(
             title = "Turn on at",
             enabled = onEnabled,
-            onEnabledChange = { onEnabled = it; scope.launch { store.setTimer(on = true, enabled = it, hour = onHour, minute = onMinute, weeks = onWeeks) }; if (connected) sendTimers() },
+            onEnabledChange = { on ->
+                onEnabled = on
+                if (on && (onWeeks and 0x7F) == 0) onWeeks = 0x7F
+                scope.launch { store.setTimer(on = true, enabled = on, hour = onHour, minute = onMinute, weeks = onWeeks) }
+                if (connected) sendTimers()
+            },
             hour = onHour,
             onHourChange = { onHour = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = it, minute = onMinute, weeks = onWeeks) }; if (connected) sendTimers() },
             minute = onMinute,
             onMinuteChange = { onMinute = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = it, weeks = onWeeks) }; if (connected) sendTimers() },
             weeks = onWeeks,
-            onWeeksChange = { onWeeks = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = it) }; if (connected) sendTimers() },
+            onWeeksChange = { w ->
+                onWeeks = if (onEnabled && (w and 0x7F) == 0) 0x7F else w
+                scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = onWeeks) }
+                if (connected) sendTimers()
+            },
         )
         HorizontalDivider()
         TimerEditor(
             title = "Turn off at",
             enabled = offEnabled,
-            onEnabledChange = { offEnabled = it; scope.launch { store.setTimer(on = false, enabled = it, hour = offHour, minute = offMinute, weeks = offWeeks) }; if (connected) sendTimers() },
+            onEnabledChange = { on ->
+                offEnabled = on
+                if (on && (offWeeks and 0x7F) == 0) offWeeks = 0x7F
+                scope.launch { store.setTimer(on = false, enabled = on, hour = offHour, minute = offMinute, weeks = offWeeks) }
+                if (connected) sendTimers()
+            },
             hour = offHour,
             onHourChange = { offHour = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = it, minute = offMinute, weeks = offWeeks) }; if (connected) sendTimers() },
             minute = offMinute,
             onMinuteChange = { offMinute = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = it, weeks = offWeeks) }; if (connected) sendTimers() },
             weeks = offWeeks,
-            onWeeksChange = { offWeeks = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = it) }; if (connected) sendTimers() },
+            onWeeksChange = { w ->
+                offWeeks = if (offEnabled && (w and 0x7F) == 0) 0x7F else w
+                scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = offWeeks) }
+                if (connected) sendTimers()
+            },
         )
         Button(
             onClick = {
@@ -1772,10 +1835,23 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
                 )
                 ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
                 ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
+                stampSent()
             },
             enabled = connected,
         ) {
-            Text("Send to strip")
+            Text("Send timers and clock")
+        }
+        if (lastSentAt.isNotEmpty()) {
+            Text("Sent to strip at $lastSentAt", style = MaterialTheme.typography.bodySmall)
+        }
+        val stripSummary = ble.stripTimerSummary
+        if (stripSummary != null) {
+            Text("Strip reports: $stripSummary", style = MaterialTheme.typography.bodySmall)
+        } else if (connected) {
+            Text(
+                "Waiting for the strip's timer readback, it arrives on the keepalive read.",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
 }
@@ -1847,8 +1923,16 @@ private fun WeekdayPicker(weeks: Int, enabled: Boolean, onChange: (Int) -> Unit)
     }
 }
 
-private fun weeksWithEnable(enabled: Boolean, weeks: Int): Int =
-    (weeks and 0x7F) or (if (enabled) 0x80 else 0)
+private fun weeksWithEnable(enabled: Boolean, weeks: Int): Int {
+    // Bit 7 is the enable flag, bits 0 to 6 are the weekdays. An enabled timer
+    // with no days selected is off on the strip (0x80), which is why the app
+    // defaults an empty selection to every day. Disabled timers send zero so the
+    // strip clears them.
+    if (!enabled) return 0
+    val days = weeks and 0x7F
+    val effectiveDays = if (days == 0) 0x7F else days
+    return effectiveDays or 0x80
+}
 
 @Composable
 private fun PermissionBanner(onRequest: () -> Unit, onSettings: () -> Unit) {

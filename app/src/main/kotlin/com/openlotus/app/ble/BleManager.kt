@@ -81,6 +81,14 @@ class BleManager(private val context: Context) {
     var status by mutableStateOf("Idle")
         private set
 
+    /**
+     * Last timer frame the strip reported on a read, formatted for the UI.
+     * The strip echoes its stored schedule on fff3, which is the only way to
+     * see what it actually kept.
+     */
+    var stripTimerSummary by mutableStateOf<String?>(null)
+        private set
+
     private var gatt: BluetoothGatt? = null
     private var writeCharacteristic: BluetoothGattCharacteristic? = null
 
@@ -120,6 +128,36 @@ class BleManager(private val context: Context) {
             AppLog.d(TAG, "status: $value")
             status = value
         }
+    }
+
+    /**
+     * The strip echoes its stored schedule as 7E 08 82 hh mm ss mode days EF on
+     * a read. Decode it so the UI can show what the strip actually kept.
+     */
+    private fun parseTimerFrame(value: ByteArray) {
+        if (value.size < 9) return
+        if ((value[0].toInt() and 0xFF) != 0x7E) return
+        if ((value[2].toInt() and 0xFF) != 0x82) return
+        val hour = value[3].toInt() and 0xFF
+        val minute = value[4].toInt() and 0xFF
+        val mode = value[6].toInt() and 0xFF
+        val days = value[7].toInt() and 0xFF
+        val enabled = (days and 0x80) != 0
+        val dayBits = days and 0x7F
+        val dayText = when {
+            dayBits == 0x7F -> "every day"
+            dayBits == 0 -> "no days"
+            else -> "${Integer.bitCount(dayBits)} day(s)"
+        }
+        val summary = "%s %02d:%02d, %s, %s".format(
+            if (mode == 0) "on" else "off",
+            hour,
+            minute,
+            dayText,
+            if (enabled) "enabled" else "off",
+        )
+        AppLog.d(TAG, "strip timer: $summary")
+        post { stripTimerSummary = summary }
     }
 
     // One advertisement line per device per scan. A busy area repeats the same
@@ -310,7 +348,11 @@ class BleManager(private val context: Context) {
     }
 
     private fun enqueueWrite(frame: ByteArray) {
-        if (gatt == null || writeCharacteristic == null) {
+        // Only a dropped link is fatal. While the link is up but services are
+        // still being discovered there is no write characteristic yet, so the
+        // frame is held and flushed as soon as the characteristic is ready. This
+        // is what lets the reconnect resend of timers actually land.
+        if (gatt == null) {
             AppLog.e(TAG, "send dropped, not connected")
             return
         }
@@ -319,6 +361,10 @@ class BleManager(private val context: Context) {
             writeQueue.removeFirst()
         }
         writeQueue.addLast(frame)
+        if (writeCharacteristic == null) {
+            AppLog.d(TAG, "queued until services ready, ${writeQueue.size} waiting")
+            return
+        }
         pumpWrites()
     }
 
@@ -327,9 +373,13 @@ class BleManager(private val context: Context) {
         if (writeInFlight) return
         val current = gatt
         val characteristic = writeCharacteristic
-        if (current == null || characteristic == null) {
+        if (current == null) {
             writeQueue.clear()
             AppLog.e(TAG, "send dropped, not connected")
+            return
+        }
+        if (characteristic == null) {
+            // Still discovering services. Keep the queue and flush on discovery.
             return
         }
         val frame = writeQueue.removeFirstOrNull() ?: return
@@ -449,6 +499,9 @@ class BleManager(private val context: Context) {
             }
             writeCharacteristic = characteristic
             AppLog.d(TAG, "using characteristic $CHAR_UUID properties ${characteristic.properties}")
+            // Frames queued during discovery (timer resends, for example) can go
+            // out now that the characteristic exists.
+            post { pumpWrites() }
             try {
                 val accepted = gatt.requestMtu(63)
                 AppLog.v(TAG, "requestMtu accepted $accepted")
@@ -507,12 +560,14 @@ class BleManager(private val context: Context) {
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             val value = characteristic.value ?: ByteArray(0)
             AppLog.d(TAG, "notify ${characteristic.uuid} ${Frame.hex(value)}")
+            parseTimerFrame(value)
         }
 
         @Suppress("DEPRECATION")
         override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             val value = characteristic.value ?: ByteArray(0)
             AppLog.d(TAG, "read ${characteristic.uuid} status $status ${Frame.hex(value)}")
+            parseTimerFrame(value)
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
