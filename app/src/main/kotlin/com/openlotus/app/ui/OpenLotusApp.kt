@@ -1,4 +1,4 @@
-﻿package com.openlotus.app.ui
+package com.openlotus.app.ui
 
 import android.Manifest
 import android.content.Context
@@ -10,12 +10,9 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,10 +61,7 @@ import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -96,13 +90,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import java.util.Calendar
 import kotlin.collections.mutableSetOf
-import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 private const val TAG = "ui"
 
@@ -492,11 +482,22 @@ private fun ControlScreen(
     var showWheel by rememberSaveable { mutableStateOf(false) }
     var wheelForStep by rememberSaveable { mutableStateOf(-1) }
     var showPresetEditor by rememberSaveable { mutableStateOf(false) }
-    var showRgb by rememberSaveable { mutableStateOf(false) }
+    var showRgb by rememberSaveable { mutableStateOf(true) }
     var showClock by rememberSaveable { mutableStateOf(false) }
     val presetColors = remember { mutableStateListOf<Int>() }
     var lastWheelSend by remember { mutableStateOf(0L) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
+    var lastSentNote by remember { mutableStateOf("") }
+
+    fun stampSent(note: String) {
+        val now = Calendar.getInstance()
+        lastSentNote = "%s at %02d:%02d:%02d".format(
+            note,
+            now.get(Calendar.HOUR_OF_DAY),
+            now.get(Calendar.MINUTE),
+            now.get(Calendar.SECOND),
+        )
+    }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -554,6 +555,7 @@ private fun ControlScreen(
         modeCode = 0
         player.stop()
         sendCal(ble, r, g, b)
+        stampSent(hex(AndroidColor.rgb(r, g, b)))
         scope.launch {
             store.setColor(r, g, b)
             store.setModeCode(0)
@@ -570,6 +572,7 @@ private fun ControlScreen(
             player.stop()
             modeCode = mode.code
             ble.send(Commands.mode(mode))
+            stampSent("mode ${modeLabel(mode)}")
             scope.launch { store.setModeCode(mode.code) }
         }
     }
@@ -650,7 +653,7 @@ private fun ControlScreen(
                 .background(Color(achievedColor))
                 .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small)
                 .clickable {
-                    AppLog.d(TAG, "open color wheel")
+                    AppLog.d(TAG, "open color picker")
                     showWheel = true
                 },
             contentAlignment = Alignment.Center,
@@ -663,7 +666,7 @@ private fun ControlScreen(
         }
         if (clipped.isEmpty()) {
             Text(
-                "Tap the swatch to pick a color. This is what the strip will show.",
+                "This is what the strip will show. Use the sliders below or open the color picker.",
                 style = MaterialTheme.typography.bodySmall,
             )
         } else {
@@ -674,9 +677,22 @@ private fun ControlScreen(
                 style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.error),
             )
         }
+        OutlinedButton(
+            onClick = {
+                AppLog.d(TAG, "open color picker")
+                showWheel = true
+            },
+            enabled = connected,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Pick a color")
+        }
+        if (lastSentNote.isNotEmpty()) {
+            Text("Sent $lastSentNote", style = MaterialTheme.typography.bodySmall)
+        }
         if (showWheel) {
             val editingStep = wheelForStep in sequence.indices
-            ColorWheelDialog(
+            ColorPickerDialog(
                 initialRed = if (editingStep) AndroidColor.red(sequence[wheelForStep].color) else red,
                 initialGreen = if (editingStep) AndroidColor.green(sequence[wheelForStep].color) else green,
                 initialBlue = if (editingStep) AndroidColor.blue(sequence[wheelForStep].color) else blue,
@@ -692,14 +708,14 @@ private fun ControlScreen(
                             player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
                         }
                     } else {
-                        AppLog.d(TAG, "wheel color $r,$g,$b")
+                        AppLog.d(TAG, "picker color $r,$g,$b")
                         pickColor(r, g, b)
                     }
                     showWheel = false
                     wheelForStep = -1
                 },
                 onLive = { r, g, b ->
-                    AppLog.t(TAG, "wheel live $r,$g,$b")
+                    AppLog.t(TAG, "picker live $r,$g,$b")
                     if (editingStep) {
                         sequence[wheelForStep] = sequence[wheelForStep].copy(color = AndroidColor.rgb(r, g, b))
                         persistSequence()
@@ -715,6 +731,7 @@ private fun ControlScreen(
                             lastWheelSend = now
                             player.stop()
                             sendCal(ble, r, g, b)
+                            stampSent(hex(AndroidColor.rgb(r, g, b)))
                         }
                     }
                 },
@@ -1191,7 +1208,7 @@ private fun PresetEditorDialog(
 }
 
 @Composable
-private fun ColorWheelDialog(
+private fun ColorPickerDialog(
     initialRed: Int,
     initialGreen: Int,
     initialBlue: Int,
@@ -1214,36 +1231,69 @@ private fun ColorWheelDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("Pick a color", style = MaterialTheme.typography.titleSmall)
-                HsvWheel(hue = hue, saturation = saturation) { h, s ->
-                    hue = h
-                    saturation = s
-                    val nr = AndroidColor.red(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value)))
-                    val ng = AndroidColor.green(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value)))
-                    val nb = AndroidColor.blue(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value)))
-                    onLive?.invoke(nr,ng,nb)
-                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(36.dp)
+                        .height(56.dp)
                         .clip(MaterialTheme.shapes.small)
-                        .background(Color(rgb)),
+                        .background(Color(rgb))
+                        .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        hex(rgb),
+                        color = if (AndroidColor.red(rgb) + AndroidColor.green(rgb) + AndroidColor.blue(rgb) > 380) Color.Black else Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+                LabeledSlider(
+                    label = "Hue ${hue.roundToInt()} degrees",
+                    value = hue,
+                    range = 0f..360f,
+                    enabled = true,
+                    onChange = {
+                        hue = it
+                        onLive?.invoke(
+                            AndroidColor.red(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value))),
+                            AndroidColor.green(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value))),
+                            AndroidColor.blue(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value))),
+                        )
+                    },
+                    onFinished = {},
+                )
+                LabeledSlider(
+                    label = "Saturation ${(saturation * 100).roundToInt()}%",
+                    value = saturation,
+                    range = 0f..1f,
+                    enabled = true,
+                    onChange = {
+                        saturation = it
+                        onLive?.invoke(
+                            AndroidColor.red(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value))),
+                            AndroidColor.green(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value))),
+                            AndroidColor.blue(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value))),
+                        )
+                    },
+                    onFinished = {},
                 )
                 LabeledSlider(
                     label = "Value ${(value * 100).roundToInt()}%",
                     value = value,
                     range = 0f..1f,
                     enabled = true,
-                    onChange = { 
+                    onChange = {
                         value = it
                         val nr = AndroidColor.red(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value)))
                         val ng = AndroidColor.green(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value)))
                         val nb = AndroidColor.blue(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, value)))
-                        onLive?.invoke(nr,ng,nb)
+                        onLive?.invoke(nr, ng, nb)
                     },
                     onFinished = {},
                 )
-                Text(hex(rgb), style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "Drag the sliders to change the color. The strip updates as you go.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onDismiss) { Text("Cancel") }
                     Button(
@@ -1258,66 +1308,6 @@ private fun ColorWheelDialog(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun HsvWheel(hue: Float, saturation: Float, onChange: (Float, Float) -> Unit) {
-    val hueColors = listOf(
-        Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red,
-    )
-    Canvas(
-        modifier = Modifier
-            .size(220.dp)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val center = Offset(size.width / 2f, size.height / 2f)
-                    val maxRadius = size.width / 2f
-                    fun report(position: Offset) {
-                        val dx = position.x - center.x
-                        val dy = position.y - center.y
-                        var degrees = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                        if (degrees < 0f) degrees += 360f
-                        val distance = sqrt(dx * dx + dy * dy)
-                        onChange(degrees % 360f, (distance / maxRadius).coerceIn(0f, 1f))
-                    }
-                    val down = awaitFirstDown()
-                    report(down.position)
-                    down.consume()
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull() ?: break
-                        if (!change.pressed) break
-                        report(change.position)
-                        change.consume()
-                    }
-                }
-            },
-    ) {
-        val center = Offset(size.width / 2f, size.height / 2f)
-        val radius = size.minDimension / 2f
-        drawCircle(
-            brush = Brush.sweepGradient(hueColors, center),
-            radius = radius,
-            center = center,
-        )
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color.White, Color.White.copy(alpha = 0f)),
-                center = center,
-                radius = radius,
-            ),
-            radius = radius,
-            center = center,
-        )
-        val angle = Math.toRadians(hue.toDouble())
-        val thumbRadius = (saturation * radius).toDouble()
-        val thumb = Offset(
-            center.x + (cos(angle) * thumbRadius).toFloat(),
-            center.y + (sin(angle) * thumbRadius).toFloat(),
-        )
-        drawCircle(color = Color.Black, radius = 9f, center = thumb)
-        drawCircle(color = Color.White, radius = 6f, center = thumb)
     }
 }
 
@@ -1942,6 +1932,18 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         }
     }
 
+    // Store writes happen when a drag ends, not on every tick, so a slider drag
+    // does not queue a burst of DataStore writes.
+    fun persistTimer(on: Boolean) {
+        scope.launch {
+            if (on) {
+                store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = onWeeks)
+            } else {
+                store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = offWeeks)
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1970,19 +1972,20 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
             onEnabledChange = { on ->
                 onEnabled = on
                 if (on && (onWeeks and 0x7F) == 0) onWeeks = 0x7F
-                scope.launch { store.setTimer(on = true, enabled = on, hour = onHour, minute = onMinute, weeks = onWeeks) }
+                persistTimer(true)
                 if (connected) sendTimers()
             },
             hour = onHour,
-            onHourChange = { onHour = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = it, minute = onMinute, weeks = onWeeks) }; if (connected) sendTimers() },
+            onHourChange = { onHour = it; if (connected) sendTimers() },
             minute = onMinute,
-            onMinuteChange = { onMinute = it; scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = it, weeks = onWeeks) }; if (connected) sendTimers() },
+            onMinuteChange = { onMinute = it; if (connected) sendTimers() },
             weeks = onWeeks,
             onWeeksChange = { w ->
                 onWeeks = if (onEnabled && (w and 0x7F) == 0) 0x7F else w
-                scope.launch { store.setTimer(on = true, enabled = onEnabled, hour = onHour, minute = onMinute, weeks = onWeeks) }
+                persistTimer(true)
                 if (connected) sendTimers()
             },
+            onCommit = { persistTimer(true) },
         )
         HorizontalDivider()
         TimerEditor(
@@ -1991,19 +1994,20 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
             onEnabledChange = { on ->
                 offEnabled = on
                 if (on && (offWeeks and 0x7F) == 0) offWeeks = 0x7F
-                scope.launch { store.setTimer(on = false, enabled = on, hour = offHour, minute = offMinute, weeks = offWeeks) }
+                persistTimer(false)
                 if (connected) sendTimers()
             },
             hour = offHour,
-            onHourChange = { offHour = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = it, minute = offMinute, weeks = offWeeks) }; if (connected) sendTimers() },
+            onHourChange = { offHour = it; if (connected) sendTimers() },
             minute = offMinute,
-            onMinuteChange = { offMinute = it; scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = it, weeks = offWeeks) }; if (connected) sendTimers() },
+            onMinuteChange = { offMinute = it; if (connected) sendTimers() },
             weeks = offWeeks,
             onWeeksChange = { w ->
                 offWeeks = if (offEnabled && (w and 0x7F) == 0) 0x7F else w
-                scope.launch { store.setTimer(on = false, enabled = offEnabled, hour = offHour, minute = offMinute, weeks = offWeeks) }
+                persistTimer(false)
                 if (connected) sendTimers()
             },
+            onCommit = { persistTimer(false) },
         )
         Button(
             onClick = {
@@ -2056,6 +2060,7 @@ private fun TimerEditor(
     onMinuteChange: (Int) -> Unit,
     weeks: Int,
     onWeeksChange: (Int) -> Unit,
+    onCommit: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2068,7 +2073,7 @@ private fun TimerEditor(
             range = 0f..23f,
             enabled = enabled,
             onChange = { onHourChange(it.toInt()) },
-            onFinished = {},
+            onFinished = onCommit,
             steps = 22,
         )
         LabeledSlider(
@@ -2077,7 +2082,7 @@ private fun TimerEditor(
             range = 0f..59f,
             enabled = enabled,
             onChange = { onMinuteChange(it.toInt()) },
-            onFinished = {},
+            onFinished = onCommit,
             steps = 58,
         )
         WeekdayPicker(weeks = weeks, enabled = enabled, onChange = onWeeksChange)
