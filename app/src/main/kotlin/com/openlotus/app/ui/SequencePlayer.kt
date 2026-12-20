@@ -28,7 +28,7 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
     private companion object {
         const val TAG = "sequence"
         const val LINK_POLL_MS = 250L
-        const val FADE_STEP_MS = 35L
+        const val FADE_STEP_MS = 45L
         const val MAX_FADE_STEPS = 30
     }
 
@@ -119,6 +119,7 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
     }
 
     fun stop() {
+        if (!playing && job == null) return
         AppLog.d(TAG, "stop(playing=$playing)")
         job?.cancel()
         job = null

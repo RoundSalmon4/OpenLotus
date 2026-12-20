@@ -45,7 +45,6 @@ class BleManager(private val context: Context) {
 
         private val NAME_PREFIXES = listOf("ELK-", "ELK~", "ELK_", "CLK-", "XSL-", "LED LIGHT STRIP")
 
-        private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val FIRST_RECONNECT_DELAY_MS = 300L
         private const val RECONNECT_DELAY_MS = 2000L
 
@@ -111,6 +110,19 @@ class BleManager(private val context: Context) {
     private var reconnectAttempts = 0
     private var keepaliveRunnable: Runnable? = null
     private var lastWriteAt = 0L
+
+    /**
+     * True after the user asked to disconnect, so an automatic reconnect does not
+     * undo it. Cleared by connect() or reconnectLast().
+     */
+    var userDisconnected by mutableStateOf(false)
+        private set
+
+    // GATT allows only one outstanding operation. A keepalive read overlapping a
+    // queued write is what produces status 147 on this stack, so both paths check
+    // this flag.
+    private var readInFlight = false
+    private var readTimeout: Runnable? = null
 
     // GATT only allows one operation at a time. The strip rejects a write with
     // status 201 (busy) while another one is in flight, so sends are queued and
@@ -188,18 +200,11 @@ class BleManager(private val context: Context) {
                 AppLog.d(TAG, "read state skipped, not ready")
                 return@post
             }
-            if (writeInFlight || writeQueue.isNotEmpty()) {
-                AppLog.d(TAG, "read state skipped, write in flight")
+            if (readInFlight || writeInFlight || writeQueue.isNotEmpty()) {
+                AppLog.d(TAG, "read state skipped, link busy")
                 return@post
             }
-            try {
-                val sent = current.readCharacteristic(characteristic)
-                AppLog.d(TAG, "read state requested $sent")
-            } catch (e: SecurityException) {
-                AppLog.e(TAG, "read state denied", e)
-            } catch (e: Exception) {
-                AppLog.d(TAG, "read state failed: ${e.javaClass.simpleName}")
-            }
+            beginRead(current, characteristic, "state")
         }
     }
 
@@ -241,6 +246,12 @@ class BleManager(private val context: Context) {
             updateStatus("Bluetooth is off")
             return
         }
+        // A second startScan on an active scan fails with SCAN_FAILED_ALREADY_STARTED.
+        try {
+            adapter.bluetoothLeScanner?.stopScan(scanCallback)
+        } catch (e: SecurityException) {
+            AppLog.e(TAG, "startScan pre-stop denied", e)
+        }
         devices.clear()
         seenAddresses.clear()
         try {
@@ -274,15 +285,46 @@ class BleManager(private val context: Context) {
     fun connect(device: BleDevice) {
         AppLog.d(TAG, "connect(${device.name} ${device.address})")
         stopScan()
-        disconnect()
+        disconnect(manual = false)
         manualDisconnect = false
+        userDisconnected = false
         lastDevice = device
         reconnectAttempts = 0
         openGatt(device)
     }
 
+    /** True when there is a strip to try again after a manual disconnect. */
+    val hasLastDevice: Boolean
+        get() = lastDevice != null
+
+    /** Try the last known strip again after a manual disconnect. */
+    fun reconnectLast(): Boolean {
+        val device = lastDevice ?: return false
+        AppLog.d(TAG, "reconnectLast ${device.address}")
+        userDisconnected = false
+        manualDisconnect = false
+        reconnectAttempts = 0
+        openGatt(device)
+        return true
+    }
+
     private fun openGatt(device: BleDevice) {
         val adapter = adapter() ?: return
+        // Never stack connections. A stale GATT that is still open makes the new
+        // one fail with 147 after a 30 second timeout.
+        val previous = gatt
+        if (previous != null) {
+            AppLog.d(TAG, "closing previous gatt before reconnect")
+            gatt = null
+            writeCharacteristic = null
+            readInFlight = false
+            try {
+                previous.disconnect()
+                previous.close()
+            } catch (e: SecurityException) {
+                AppLog.d(TAG, "previous gatt close denied")
+            }
+        }
         try {
             val remote: BluetoothDevice = adapter.getRemoteDevice(device.address)
             updateStatus("Connecting to ${device.name}")
@@ -291,7 +333,10 @@ class BleManager(private val context: Context) {
             } else {
                 remote.connectGatt(context, false, gattCallback)
             }
-            if (gatt == null) AppLog.e(TAG, "connectGatt returned null for ${device.address}")
+            if (gatt == null) {
+                AppLog.e(TAG, "connectGatt returned null for ${device.address}")
+                scheduleReconnect()
+            }
         } catch (e: SecurityException) {
             AppLog.e(TAG, "connect denied", e)
             updateStatus("Bluetooth permission missing")
@@ -301,14 +346,21 @@ class BleManager(private val context: Context) {
         }
     }
 
-    fun disconnect() {
-        AppLog.d(TAG, "disconnect()")
+    fun disconnect(manual: Boolean = true) {
+        AppLog.d(TAG, "disconnect(manual=$manual)")
+        if (manual) userDisconnected = true
         manualDisconnect = true
         main.removeCallbacks(reconnectRunnable)
         stopKeepalive()
+        readInFlight = false
+        readTimeout?.let { main.removeCallbacks(it) }
+        readTimeout = null
         val current = gatt
         gatt = null
         writeCharacteristic = null
+        writeQueue.clear()
+        writeInFlight = false
+        busyRetries = 0
         post { connectedDevice = null }
         if (current != null) {
             try {
@@ -326,24 +378,68 @@ class BleManager(private val context: Context) {
     private fun scheduleReconnect() {
         val device = lastDevice
         if (manualDisconnect || device == null) return
-        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            AppLog.d(TAG, "giving up on ${device.address}")
-            updateStatus("Disconnected, gave up")
-            return
-        }
+        // A connection attempt is already open, do not stack another.
+        if (gatt != null) return
         reconnectAttempts++
-        val delay = if (reconnectAttempts == 1) FIRST_RECONNECT_DELAY_MS else RECONNECT_DELAY_MS
-        AppLog.d(TAG, "reconnect $reconnectAttempts/$MAX_RECONNECT_ATTEMPTS in ${delay}ms")
-        updateStatus("Reconnecting ($reconnectAttempts/$MAX_RECONNECT_ATTEMPTS)")
+        val delay = when {
+            reconnectAttempts == 1 -> FIRST_RECONNECT_DELAY_MS
+            reconnectAttempts < 5 -> RECONNECT_DELAY_MS
+            else -> 5000L
+        }
+        AppLog.d(TAG, "reconnect $reconnectAttempts in ${delay}ms")
+        updateStatus("Reconnecting (attempt $reconnectAttempts)")
         main.removeCallbacks(reconnectRunnable)
         main.postDelayed(reconnectRunnable, delay)
     }
 
     private fun attemptReconnect() {
-        if (manualDisconnect) return
+        if (manualDisconnect || userDisconnected) return
+        if (gatt != null) return
         val device = lastDevice ?: return
         AppLog.d(TAG, "reconnecting to ${device.address}")
         openGatt(device)
+    }
+
+    /**
+     * Start one read if the link is idle. Keeps the read flag set until the
+     * callback or the watchdog clears it, so a write never starts underneath it.
+     */
+    private fun beginRead(
+        current: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        reason: String,
+    ): Boolean {
+        if (readInFlight || writeInFlight || writeQueue.isNotEmpty()) return false
+        readInFlight = true
+        readTimeout?.let { main.removeCallbacks(it) }
+        val watchdog = Runnable {
+            if (readInFlight) {
+                AppLog.d(TAG, "read timed out, clearing the busy flag")
+                readInFlight = false
+                pumpWrites()
+            }
+        }
+        readTimeout = watchdog
+        main.postDelayed(watchdog, 2500L)
+        return try {
+            val sent = current.readCharacteristic(characteristic)
+            AppLog.v(TAG, "$reason read $sent")
+            if (!sent) {
+                readInFlight = false
+                main.removeCallbacks(watchdog)
+            }
+            sent
+        } catch (e: SecurityException) {
+            AppLog.e(TAG, "$reason denied", e)
+            readInFlight = false
+            main.removeCallbacks(watchdog)
+            false
+        } catch (e: Exception) {
+            AppLog.v(TAG, "$reason skipped: ${e.javaClass.simpleName}")
+            readInFlight = false
+            main.removeCallbacks(watchdog)
+            false
+        }
     }
 
     // A benign GATT read keeps the link from idling out. fff3 advertises READ,
@@ -355,7 +451,7 @@ class BleManager(private val context: Context) {
                 val current = gatt
                 val characteristic = writeCharacteristic
                 if (current == null || characteristic == null) return
-                if (writeInFlight || writeQueue.isNotEmpty()) {
+                if (writeInFlight || writeQueue.isNotEmpty() || readInFlight) {
                     main.postDelayed(this, KEEPALIVE_MS)
                     return
                 }
@@ -363,14 +459,7 @@ class BleManager(private val context: Context) {
                     main.postDelayed(this, KEEPALIVE_MS)
                     return
                 }
-                try {
-                    val sent = current.readCharacteristic(characteristic)
-                    AppLog.v(TAG, "keepalive read $sent")
-                } catch (e: SecurityException) {
-                    AppLog.e(TAG, "keepalive denied", e)
-                } catch (e: Exception) {
-                    AppLog.v(TAG, "keepalive skipped: ${e.javaClass.simpleName}")
-                }
+                beginRead(current, characteristic, "keepalive")
                 main.postDelayed(this, KEEPALIVE_MS)
             }
         }
@@ -414,6 +503,12 @@ class BleManager(private val context: Context) {
     @Suppress("DEPRECATION")
     private fun pumpWrites() {
         if (writeInFlight) return
+        if (readInFlight) {
+            // One GATT operation at a time. A read in flight is what triggers
+            // status 147 if a write is pushed underneath it.
+            main.postDelayed({ pumpWrites() }, 80L)
+            return
+        }
         val current = gatt
         val characteristic = writeCharacteristic
         if (current == null) {
@@ -428,10 +523,14 @@ class BleManager(private val context: Context) {
         val frame = writeQueue.removeFirstOrNull() ?: return
         lastWriteAt = System.currentTimeMillis()
         writeInFlight = true
-        val type = if ((characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        } else {
+        // Ask for an ATT acknowledgement whenever the characteristic allows it.
+        // The strip exposes WRITE and WRITE_NO_RESPONSE; the acknowledged write
+        // gives real backpressure and stops the controller dropping the link
+        // under a long color stream, which is what status 147 looked like.
+        val type = if ((characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
         val watchdog = Runnable {
             if (writeInFlight) {
@@ -486,7 +585,20 @@ class BleManager(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             AppLog.d(TAG, "connection state status=$status newState=$newState")
+            // A closed connection can still deliver one callback after a new GATT
+            // exists. Acting on it clears the new state and schedules a duplicate
+            // reconnect, which is what caused the connection flapping.
+            if (this@BleManager.gatt !== gatt) {
+                AppLog.d(TAG, "ignoring stale gatt callback status=$status newState=$newState")
+                try {
+                    gatt.close()
+                } catch (e: SecurityException) {
+                    AppLog.d(TAG, "stale close denied")
+                }
+                return
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                main.removeCallbacks(reconnectRunnable)
                 val device = try {
                     BleDevice(gatt.device.name ?: "", gatt.device.address)
                 } catch (e: SecurityException) {
@@ -512,6 +624,9 @@ class BleManager(private val context: Context) {
                 writeCharacteristic = null
                 writeQueue.clear()
                 onWriteFinished()
+                readInFlight = false
+                readTimeout?.let { main.removeCallbacks(it) }
+                readTimeout = null
                 stopKeepalive()
                 post {
                     connectedDevice = null
@@ -522,10 +637,8 @@ class BleManager(private val context: Context) {
                 } catch (e: SecurityException) {
                     AppLog.e(TAG, "close denied", e)
                 }
-                if (this@BleManager.gatt === gatt) {
-                    this@BleManager.gatt = null
-                }
-                if (manualDisconnect) {
+                this@BleManager.gatt = null
+                if (manualDisconnect || userDisconnected) {
                     updateStatus("Disconnected")
                 } else {
                     scheduleReconnect()
@@ -535,6 +648,10 @@ class BleManager(private val context: Context) {
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             AppLog.d(TAG, "services discovered status=$status")
+            if (this@BleManager.gatt !== gatt) {
+                AppLog.d(TAG, "ignoring stale service discovery")
+                return
+            }
             val service = gatt.getService(SERVICE_UUID)
             if (service == null) {
                 AppLog.e(TAG, "service $SERVICE_UUID not found")
@@ -604,6 +721,12 @@ class BleManager(private val context: Context) {
                 null
             }
             post {
+                // A write the watchdog already gave up on can still report here.
+                // Acting on it would clear the flag for the next frame.
+                if (!writeInFlight) {
+                    AppLog.v(TAG, "late write callback ignored")
+                    return@post
+                }
                 if (sentAt != null) {
                     busyRetries = 0
                     lastWriteSentAt = sentAt
@@ -625,6 +748,12 @@ class BleManager(private val context: Context) {
             val value = characteristic.value ?: ByteArray(0)
             AppLog.d(TAG, "read ${characteristic.uuid} status $status ${Frame.hex(value)}")
             parseTimerFrame(value)
+            post {
+                readInFlight = false
+                readTimeout?.let { main.removeCallbacks(it) }
+                readTimeout = null
+                pumpWrites()
+            }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {

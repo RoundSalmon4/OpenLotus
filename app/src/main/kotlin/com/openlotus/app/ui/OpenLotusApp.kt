@@ -244,8 +244,14 @@ fun OpenLotusApp() {
                 now.get(Calendar.DAY_OF_WEEK) - 1,
             )
         )
-        manager.send(Commands.schedule(s.timerOnHour, s.timerOnMinute, 0, 0, weeksWithEnable(s.timerOnEnabled, s.timerOnWeeks)))
-        manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(s.timerOffEnabled, s.timerOffWeeks)))
+        if (s.timerKnown) {
+            manager.send(Commands.schedule(s.timerOnHour, s.timerOnMinute, 0, 0, weeksWithEnable(s.timerOnEnabled, s.timerOnWeeks)))
+            manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(s.timerOffEnabled, s.timerOffWeeks)))
+        } else {
+            // No stored timer state, for example right after a fresh install.
+            // Sending defaults here would wipe a schedule the strip still keeps.
+            AppLog.d(TAG, "timer state unknown, leaving the strip schedule alone")
+        }
     }
 
     // Push the saved state on every connect, so the strip comes back the way it
@@ -275,6 +281,10 @@ fun OpenLotusApp() {
     LaunchedEffect(ble, permissionsGranted) {
         if (!permissionsGranted) return@LaunchedEffect
         if (ble?.connectedDevice != null) return@LaunchedEffect
+        if (ble?.userDisconnected == true) {
+            AppLog.d(TAG, "auto connect skipped, user disconnected")
+            return@LaunchedEffect
+        }
         val saved = store.settingsFlow.first()
         if (saved.lastDeviceAddress.isNotBlank()) {
             AppLog.d(TAG, "auto connecting to saved ${saved.lastDeviceAddress}")
@@ -376,6 +386,15 @@ private fun DeviceScreen(ble: BleManager) {
                 onClick = { AppLog.d(TAG, "disconnect pressed"); ble.disconnect() },
                 enabled = ble.connectedDevice != null,
             ) { Text("Disconnect") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    AppLog.d(TAG, "reconnect pressed")
+                    ble.reconnectLast()
+                },
+                enabled = ble.connectedDevice == null && ble.hasLastDevice,
+            ) { Text("Reconnect last strip") }
         }
         Spacer(Modifier.height(12.dp))
         if (ble.devices.isEmpty()) {
@@ -1151,8 +1170,19 @@ private fun SequenceScreen(
         )
         Button(
             onClick = {
-                AppLog.d(TAG, "sequence button, playing=${player.playing}, steps=${sequence.size}")
-                player.toggle(scope, sequence.toList(), 0, fadeMs.toLong())
+                if (player.playing) {
+                    AppLog.d(TAG, "sequence stop, restore ${hex(currentColor)}")
+                    player.stop()
+                    sendCal(
+                        ble,
+                        (currentColor shr 16) and 0xFF,
+                        (currentColor shr 8) and 0xFF,
+                        currentColor and 0xFF,
+                    )
+                } else {
+                    AppLog.d(TAG, "sequence start, steps=${sequence.size}")
+                    player.toggle(scope, sequence.toList(), 0, fadeMs.toLong())
+                }
             },
             enabled = player.playing || (connected && sequence.isNotEmpty()),
         ) {
@@ -1181,6 +1211,7 @@ private fun MoreScreen(
             MoreRow("Devices", "Scan, connect, disconnect") { onRoute(1) }
             MoreRow("Strip clock", "Timers need the strip's own clock") { onRoute(2) }
             MoreRow("Color correction", "Make the strip match what you pick") { onRoute(3) }
+            MoreRow("Backup and restore", "Export or import your settings") { onRoute(5) }
             MoreRow("Log", "Every frame the app sent") { onRoute(4) }
             HorizontalDivider()
             Text("Status: ${ble.status}", style = MaterialTheme.typography.bodySmall)
@@ -1191,6 +1222,7 @@ private fun MoreScreen(
         1 -> "Devices"
         2 -> "Strip clock"
         3 -> "Color correction"
+        5 -> "Backup and restore"
         else -> "Log"
     }
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1207,6 +1239,7 @@ private fun MoreScreen(
                 1 -> DeviceScreen(ble)
                 2 -> ClockScreen(ble)
                 3 -> CalibrateScreen(ble, scope, store)
+                5 -> BackupScreen(scope, store)
                 else -> LogScreen()
             }
         }
@@ -1219,6 +1252,71 @@ private fun MoreRow(title: String, subtitle: String, onClick: () -> Unit) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             Text(subtitle, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun BackupScreen(scope: CoroutineScope, store: SettingsStore) {
+    val context = LocalContext.current
+    var note by remember { mutableStateOf("") }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val json = store.exportJson()
+                context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
+                note = "Exported settings to the selected file."
+                AppLog.d(TAG, "settings exported")
+            } catch (e: Exception) {
+                note = "Export failed: ${e.message}"
+                AppLog.e(TAG, "settings export failed", e)
+            }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val text = context.contentResolver.openInputStream(uri)
+                    ?.bufferedReader()
+                    ?.use { it.readText() }
+                    .orEmpty()
+                store.importJson(text)
+                note = "Imported. Restart the app so every screen reloads the new values."
+                AppLog.d(TAG, "settings imported")
+            } catch (e: Exception) {
+                note = "Import failed: ${e.message}"
+                AppLog.e(TAG, "settings import failed", e)
+            }
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Backup and restore", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "Exports colors, quick colors, sequence, timers and calibration to a JSON file. " +
+                "The strip keeps its own timer schedule, this backs up what the app knows. " +
+                "Use it before reinstalling a debug build, which can wipe app data.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Button(onClick = { exportLauncher.launch("openlotus-settings.json") }) {
+            Text("Export settings")
+        }
+        Button(onClick = { importLauncher.launch(arrayOf("application/json")) }) {
+            Text("Import settings")
+        }
+        if (note.isNotEmpty()) {
+            Text(note, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -2160,6 +2258,7 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         AppLog.d(TAG, "verify timer ${if (on) "on" else "off"} $hour:$minute")
         ble.send(Commands.schedule(hour, minute, 0, if (on) 0 else 1, weeksWithEnable(enabled, weeks)))
         stampSent()
+        persistTimer(on)
         scope.launch {
             // The read can land while the write is still in flight, so try twice.
             repeat(2) {
@@ -2254,6 +2353,8 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
                 ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
                 ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
                 stampSent()
+                persistTimer(true)
+                persistTimer(false)
             },
             enabled = connected,
         ) {
@@ -2266,8 +2367,8 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         HorizontalDivider()
         Text("Delivery", style = MaterialTheme.typography.titleSmall)
         Text(
-            "A completed write only means the frame left the phone; the strip does not acknowledge " +
-                "colors or timers. The readback is the real confirmation, and the strip " +
+            "A completed write means the frame reached the strip's Bluetooth stack. The firmware " +
+                "can still ignore a value, so the readback is the real confirmation. The strip " +
                 "returns one timer per read, so use Check to confirm each one.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -2333,7 +2434,7 @@ private fun TimerStatus(
                 style = MaterialTheme.typography.bodySmall,
             )
             Text(
-                if (sentAt.isEmpty()) "Not sent in this session yet" else "Sent at $sentAt, the Bluetooth stack reported the write as sent",
+                if (sentAt.isEmpty()) "Not sent in this session yet" else "Sent at $sentAt, the link reported the write complete",
                 style = MaterialTheme.typography.bodySmall,
             )
             Text(

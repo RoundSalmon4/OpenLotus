@@ -11,7 +11,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.openlotus.app.log.AppLog
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private const val TAG = "settings"
 private const val DATA_STORE_NAME = "openlotus_prefs"
@@ -34,6 +36,8 @@ data class Settings(
     val sequenceJson: String = "[]",
     val lastDeviceAddress: String = "",
     val lastDeviceName: String = "",
+    /** True once the app has stored timer values, so a fresh install does not clear the strip. */
+    val timerKnown: Boolean = false,
     val timerOnEnabled: Boolean = false,
     val timerOnHour: Int = 8,
     val timerOnMinute: Int = 0,
@@ -162,8 +166,7 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun setTimer(on: Boolean, enabled: Boolean, hour: Int, minute: Int, weeks: Int) {
-        val h = hour.coerceIn(0, 23)
+    suspend fun setTimer(on: Boolean, enabled: Boolean, hour: Int, minute: Int, weeks: Int) {        val h = hour.coerceIn(0, 23)
         val m = minute.coerceIn(0, 59)
         val w = weeks and 0xFF
         AppLog.d(TAG, "setTimer ${if (on) "on" else "off"} enabled=$enabled $h:$m weeks=${Integer.toBinaryString(w)}")
@@ -180,6 +183,79 @@ class SettingsStore(private val context: Context) {
                 it[Keys.timerOffWeeks] = w
             }
         }
+    }
+
+    /**
+     * Everything a reinstall would otherwise lose: colors, sequence, timers,
+     * quick colors and calibration. The strip's own schedule is not included,
+     * it lives on the strip.
+     */
+    suspend fun exportJson(): String {
+        val s = settingsFlow.first()
+        val o = JSONObject()
+        o.put("version", 1)
+        o.put("brightness", s.brightness)
+        o.put("speed", s.speed)
+        o.put("red", s.red)
+        o.put("green", s.green)
+        o.put("blue", s.blue)
+        o.put("dwellMs", s.dwellMs)
+        o.put("fadeMs", s.fadeMs)
+        o.put("powerOn", s.powerOn)
+        o.put("powerKnown", s.powerKnown)
+        o.put("modeCode", s.modeCode)
+        o.put("sequenceJson", s.sequenceJson)
+        o.put("presetColors", s.presetColors)
+        o.put("timerOnEnabled", s.timerOnEnabled)
+        o.put("timerOnHour", s.timerOnHour)
+        o.put("timerOnMinute", s.timerOnMinute)
+        o.put("timerOnWeeks", s.timerOnWeeks)
+        o.put("timerOffEnabled", s.timerOffEnabled)
+        o.put("timerOffHour", s.timerOffHour)
+        o.put("timerOffMinute", s.timerOffMinute)
+        o.put("timerOffWeeks", s.timerOffWeeks)
+        o.put("calRedGain", s.calRedGain)
+        o.put("calGreenGain", s.calGreenGain)
+        o.put("calBlueGain", s.calBlueGain)
+        o.put("calGamma", s.calGamma)
+        o.put("calModel", s.calModel)
+        AppLog.d(TAG, "exported settings ${o.toString().length}b")
+        return o.toString(2)
+    }
+
+    /** Apply an exported file. Values are clamped, unknown fields are ignored. */
+    suspend fun importJson(text: String) {
+        val o = JSONObject(text)
+        val version = o.optInt("version", 0)
+        if (version < 1) throw IllegalArgumentException("unsupported settings version $version")
+        AppLog.d(TAG, "importing settings")
+        context.dataStore.edit { p ->
+            p[Keys.brightness] = o.optInt("brightness", 60).coerceIn(0, 100)
+            p[Keys.speed] = o.optInt("speed", 50).coerceIn(0, 100)
+            p[Keys.red] = o.optInt("red", 255).coerceIn(0, 255)
+            p[Keys.green] = o.optInt("green", 80).coerceIn(0, 255)
+            p[Keys.blue] = o.optInt("blue", 0).coerceIn(0, 255)
+            p[Keys.dwellMs] = o.optInt("dwellMs", 800).coerceIn(100, 60000)
+            p[Keys.fadeMs] = o.optInt("fadeMs", 0).coerceIn(0, 1000)
+            p[Keys.powerOn] = o.optBoolean("powerOn", false)
+            p[Keys.modeCode] = o.optInt("modeCode", 0).coerceIn(0, 0xFF)
+            p[Keys.sequenceJson] = o.optString("sequenceJson", "[]")
+            p[Keys.presetColors] = o.optString("presetColors", "")
+            p[Keys.timerOnEnabled] = o.optBoolean("timerOnEnabled", false)
+            p[Keys.timerOnHour] = o.optInt("timerOnHour", 8).coerceIn(0, 23)
+            p[Keys.timerOnMinute] = o.optInt("timerOnMinute", 0).coerceIn(0, 59)
+            p[Keys.timerOnWeeks] = o.optInt("timerOnWeeks", 0x7F) and 0xFF
+            p[Keys.timerOffEnabled] = o.optBoolean("timerOffEnabled", false)
+            p[Keys.timerOffHour] = o.optInt("timerOffHour", 23).coerceIn(0, 23)
+            p[Keys.timerOffMinute] = o.optInt("timerOffMinute", 0).coerceIn(0, 59)
+            p[Keys.timerOffWeeks] = o.optInt("timerOffWeeks", 0x7F) and 0xFF
+            p[Keys.calRedGain] = o.optDouble("calRedGain", 1.0).toFloat().coerceIn(0.5f, 2f)
+            p[Keys.calGreenGain] = o.optDouble("calGreenGain", 1.0).toFloat().coerceIn(0.5f, 2f)
+            p[Keys.calBlueGain] = o.optDouble("calBlueGain", 1.0).toFloat().coerceIn(0.5f, 2f)
+            p[Keys.calGamma] = o.optDouble("calGamma", 1.0).toFloat().coerceIn(0.5f, 2.5f)
+            p[Keys.calModel] = 2
+        }
+        AppLog.d(TAG, "imported settings")
     }
 
     private fun mapToSettings(prefs: Preferences): Settings {
@@ -202,6 +278,7 @@ class SettingsStore(private val context: Context) {
             sequenceJson = prefs[Keys.sequenceJson] ?: "[]",
             lastDeviceAddress = prefs[Keys.lastDeviceAddress] ?: "",
             lastDeviceName = prefs[Keys.lastDeviceName] ?: "",
+            timerKnown = prefs.contains(Keys.timerOnEnabled) || prefs.contains(Keys.timerOffEnabled),
             timerOnEnabled = prefs[Keys.timerOnEnabled] ?: false,
             timerOnHour = prefs[Keys.timerOnHour] ?: 8,
             timerOnMinute = prefs[Keys.timerOnMinute] ?: 0,
