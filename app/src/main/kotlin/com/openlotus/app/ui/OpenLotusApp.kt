@@ -837,6 +837,8 @@ private fun SequenceScreen(
     val connected = ble.connectedDevice != null
     var defaultDwell by rememberSaveable { mutableStateOf(800) }
     var fadeMs by rememberSaveable { mutableStateOf(0) }
+    var transition by rememberSaveable { mutableStateOf(0) }
+    val transitionType = Transition.entries.getOrElse(transition) { Transition.CROSSFADE }
     var selected by rememberSaveable { mutableStateOf(-1) }
     val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
     var seeded by rememberSaveable { mutableStateOf(false) }
@@ -851,6 +853,7 @@ private fun SequenceScreen(
         val loaded = store.settingsFlow.first()
         defaultDwell = loaded.dwellMs
         fadeMs = loaded.fadeMs
+        transition = loaded.transition
         currentColor = AndroidColor.rgb(loaded.red, loaded.green, loaded.blue)
         quickColors.clear()
         quickColors.addAll(jsonToPresets(loaded.presetColors))
@@ -895,7 +898,7 @@ private fun SequenceScreen(
         persistSequence()
         sendSequencePreview()
         if (player.playing) {
-            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
         }
     }
 
@@ -907,7 +910,7 @@ private fun SequenceScreen(
         persistSequence()
         sendSequencePreview()
         if (player.playing) {
-            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
         }
     }
 
@@ -926,7 +929,7 @@ private fun SequenceScreen(
         }
         Text("Color sequence", style = MaterialTheme.typography.titleSmall)
         Text(
-            "Play colors from the phone. Hold and fade come from the app, so the sequence " +
+            "Play colors from the phone. Hold and transition come from the app, so the sequence " +
                 "pauses if the link drops.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -1111,7 +1114,7 @@ private fun SequenceScreen(
                     persistSequence()
                     sendSequencePreview()
                     if (player.playing) {
-                        player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                        player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                     }
                 },
             )
@@ -1126,7 +1129,7 @@ private fun SequenceScreen(
                 persistSequence()
                 sendSequencePreview()
                 if (player.playing) {
-                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                 }
             }) {
                 Text("Use this hold for every step")
@@ -1150,23 +1153,62 @@ private fun SequenceScreen(
                 persistSequence()
                 sendSequencePreview()
                 if (player.playing) {
-                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                 }
             },
         )
+        Text("Transition between colors", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Transition.entries.forEach { option ->
+                val selected = transitionType == option
+                OutlinedButton(
+                    onClick = {
+                        transition = option.ordinal
+                        if (option != Transition.CUT && fadeMs <= 0) {
+                            fadeMs = 500
+                            scope.launch { store.setFade(fadeMs) }
+                        }
+                        scope.launch { store.setTransition(option.ordinal) }
+                        AppLog.d(TAG, "transition ${option.label} fade=$fadeMs")
+                        if (player.playing) {
+                            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), option)
+                        }
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                    ),
+                ) {
+                    Text(option.label)
+                }
+            }
+        }
         LabeledSlider(
-            label = "Fade ${if (fadeMs <= 0) "off" else holdText(fadeMs)}",
+            label = if (transitionType == Transition.CUT || fadeMs <= 0) {
+                "Transition off"
+            } else {
+                "Transition ${holdText(fadeMs)}"
+            },
             value = fadeMs.toFloat(),
-            range = 0f..1000f,
-            enabled = true,
+            range = 0f..3000f,
+            enabled = transitionType != Transition.CUT,
             onChange = { fadeMs = it.toInt() },
             onFinished = {
-                AppLog.d(TAG, "fade $fadeMs")
+                AppLog.d(TAG, "transition ${transitionType.label} $fadeMs")
                 scope.launch { store.setFade(fadeMs) }
                 if (player.playing) {
-                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                 }
             },
+        )
+        Text(
+            "Crossfade blends the two colors in linear light. Gradual moves through the hue " +
+                "between them, which looks more like the strip's own gradual effects. Both are " +
+                "sent from the phone, so the smoothness is limited by Bluetooth.",
+            style = MaterialTheme.typography.bodySmall,
         )
         Button(
             onClick = {
@@ -1181,7 +1223,7 @@ private fun SequenceScreen(
                     )
                 } else {
                     AppLog.d(TAG, "sequence start, steps=${sequence.size}")
-                    player.toggle(scope, sequence.toList(), 0, fadeMs.toLong())
+                    player.toggle(scope, sequence.toList(), 0, fadeMs.toLong(), transitionType)
                 }
             },
             enabled = player.playing || (connected && sequence.isNotEmpty()),
