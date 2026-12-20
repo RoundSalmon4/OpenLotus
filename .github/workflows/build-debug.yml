@@ -38,6 +38,15 @@ jobs:
           gradle-version: "9.8.1"
           validate-wrappers: false
 
+      # A fresh debug keystore on every runner changes the APK signature, which
+      # forces an uninstall before installing the next build and wipes app data.
+      # Keeping one keystore lets a new debug APK install in place.
+      - name: cache debug keystore
+        uses: actions/cache@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
       - name: read version
         id: version
         run: |

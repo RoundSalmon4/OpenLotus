@@ -22,6 +22,8 @@ app is closed source and does not let you cycle a set of colors the way I wanted
   sequence and warm whites all come out the color you asked for, and it says when
   a channel cannot reach a value
 - remembers your settings, quick colors and sequence between launches
+- export and import settings as a JSON file, so a reinstall does not lose
+  colors, sequence, timers or calibration
 - pushes power, brightness and the last color or effect when it reconnects, so
   the strip comes back the way you left it
 - remembers the last strip and reconnects to it, including after a dropped link
@@ -50,7 +52,9 @@ untested.
 CI runs the tests on every push and pull request through the `test` workflow.
 Nothing is built as part of that check. The APK workflows are manual:
 
-- `build debug` uploads a debug APK.
+- `build debug` uploads a debug APK. The workflow caches the debug keystore, so
+  successive debug builds share a signature and install over each other without
+  wiping app data.
 - `build release` uploads a release APK without tagging or publishing. It needs
   the release keystore secrets to be signed, so without them the APK is unsigned
   and has to be signed before installing.
