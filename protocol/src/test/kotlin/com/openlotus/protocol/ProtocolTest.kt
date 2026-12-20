@@ -35,6 +35,18 @@ class ProtocolTest {
     }
 
     @Test
+    fun lampColorAppendsSelectorAfterTerminator() {
+        assertArrayEquals(
+            bytes(0x7E, 0x08, 0x05, 0x03, 1, 2, 3, 0x10, 0xEF, 1),
+            Commands.colorForLamp(1, 2, 3, 1),
+        )
+        assertArrayEquals(
+            bytes(0x7E, 0x08, 0x05, 0x03, 1, 2, 3, 0x10, 0xEF, 3),
+            Commands.colorForLamp(1, 2, 3, 9),
+        )
+    }
+
+    @Test
     fun musicColorUsesFlagThirtyTwo() {
         assertArrayEquals(bytes(0x7E, 0x07, 0x05, 0x03, 1, 2, 3, 0x20, 0xEF), Commands.musicColor(1, 2, 3))
     }

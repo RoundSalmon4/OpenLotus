@@ -130,6 +130,22 @@ object Commands {
     }
 
     // Built but not wired into the UI yet, needs a real strip test first.
+    /**
+     * Experimental two-channel color. The stock app appends a lamp selector
+     * (1, 2, 3 for both) after the terminated frame and bumps the length byte,
+     * so the result is 10 bytes and is not a normal Frame. Only useful on a
+     * receiver with two separately driven outputs.
+     */
+    fun colorForLamp(red: Int, green: Int, blue: Int, lamp: Int): ByteArray {
+        val base = color(red, green, blue)
+        val out = ByteArray(base.size + 1)
+        base.copyInto(out)
+        out[base.size] = lamp.coerceIn(1, 3).toByte()
+        out[1] = (out[1] + 1).toByte()
+        return Frame.logged("color lamp $lamp $red,$green,$blue", out)
+    }
+
+    // Built but not wired into the UI yet, needs a real strip test first.
     /** Same as [color] but tagged as music driven (flag 0x20). */
     fun musicColor(red: Int, green: Int, blue: Int): ByteArray {
         val r = red.coerceIn(0, 255)
