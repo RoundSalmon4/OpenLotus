@@ -1212,6 +1212,7 @@ private fun MoreScreen(
             MoreRow("Strip clock", "Timers need the strip's own clock") { onRoute(2) }
             MoreRow("Color correction", "Make the strip match what you pick") { onRoute(3) }
             MoreRow("Backup and restore", "Export or import your settings") { onRoute(5) }
+            MoreRow("Two-channel test", "Check if the receiver has two outputs") { onRoute(6) }
             MoreRow("Log", "Every frame the app sent") { onRoute(4) }
             HorizontalDivider()
             Text("Status: ${ble.status}", style = MaterialTheme.typography.bodySmall)
@@ -1223,6 +1224,7 @@ private fun MoreScreen(
         2 -> "Strip clock"
         3 -> "Color correction"
         5 -> "Backup and restore"
+        6 -> "Two-channel test"
         else -> "Log"
     }
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1240,6 +1242,7 @@ private fun MoreScreen(
                 2 -> ClockScreen(ble)
                 3 -> CalibrateScreen(ble, scope, store)
                 5 -> BackupScreen(scope, store)
+                6 -> TwoChannelTestScreen(ble)
                 else -> LogScreen()
             }
         }
@@ -1253,6 +1256,68 @@ private fun MoreRow(title: String, subtitle: String, onClick: () -> Unit) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             Text(subtitle, style = MaterialTheme.typography.bodySmall)
         }
+    }
+}
+
+@Composable
+private fun TwoChannelTestScreen(ble: BleManager) {
+    val connected = ble.connectedDevice != null
+    var note by remember { mutableStateOf("") }
+
+    fun sendTwo(first: Triple<Int, Int, Int>, second: Triple<Int, Int, Int>) {
+        val f1 = Commands.colorForLamp(first.first, first.second, first.third, 1)
+        val f2 = Commands.colorForLamp(second.first, second.second, second.third, 2)
+        AppLog.d(TAG, "two channel test lamp1=${Frame.hex(f1)} lamp2=${Frame.hex(f2)}")
+        ble.send(f1)
+        ble.send(f2)
+        note = "Sent lamp 1 and lamp 2. Look at both strips."
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Two-channel test", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "The stock app can address two lamps by appending a selector byte to the color frame. " +
+                "That only separates the strips if they are wired to two outputs. If both are on " +
+                "the same output they share the signal and will always match.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Button(
+            onClick = { sendTwo(Triple(255, 0, 0), Triple(0, 255, 0)) },
+            enabled = connected,
+        ) {
+            Text("Lamp 1 red, lamp 2 green")
+        }
+        Button(
+            onClick = { sendTwo(Triple(0, 255, 0), Triple(255, 0, 0)) },
+            enabled = connected,
+        ) {
+            Text("Lamp 1 green, lamp 2 red")
+        }
+        OutlinedButton(
+            onClick = {
+                val frame = Commands.colorForLamp(255, 255, 255, 3)
+                AppLog.d(TAG, "two channel test both=${Frame.hex(frame)}")
+                ble.send(frame)
+                note = "Sent white to both."
+            },
+            enabled = connected,
+        ) {
+            Text("Both white")
+        }
+        if (note.isNotEmpty()) {
+            Text(note, style = MaterialTheme.typography.bodySmall)
+        }
+        Text(
+            "Each press logs the exact frame in the Log tab. If both strips show the same color, " +
+                "the receiver has one output and a second controller is needed for different colors.",
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 
