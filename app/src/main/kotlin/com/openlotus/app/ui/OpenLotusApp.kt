@@ -126,7 +126,6 @@ private fun jsonToPresets(json: String): MutableList<Int> {
 
 @Composable
 fun OpenLotusApp() {
-    AppLog.t(TAG, "OpenLotusApp()")
     val context = LocalContext.current
     val serviceConnection = remember { BleServiceConnection() }
     var ble by remember { mutableStateOf<BleManager?>(null) }
@@ -190,6 +189,23 @@ fun OpenLotusApp() {
     }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         permissionsGranted = hasAllPermissions(context, permissions)
+    }
+
+    // Keep the strip's clock close to the phone without asking. It is also sent
+    // on connect and whenever timers are sent; this covers a long background gap.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        val manager = ble ?: return@LifecycleEventEffect
+        if (manager.connectedDevice == null) return@LifecycleEventEffect
+        val now = Calendar.getInstance()
+        AppLog.d(TAG, "clock sync on resume")
+        manager.send(
+            Commands.systemTime(
+                now.get(Calendar.HOUR_OF_DAY),
+                now.get(Calendar.MINUTE),
+                now.get(Calendar.SECOND),
+                now.get(Calendar.DAY_OF_WEEK) - 1,
+            )
+        )
     }
     LaunchedEffect(Unit) {
         if (!permissionsGranted) {
@@ -335,16 +351,21 @@ private fun ConnectionBar(ble: BleManager) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
+        val sent = ble.lastWriteSentAt
         Text(
-            if (device != null) "Connected to ${device.name}" else ble.status,
+            when {
+                device == null -> ble.status
+                sent == null -> "Connected to ${device.name}"
+                else -> "Connected to ${device.name}, last frame sent $sent"
+            },
             style = MaterialTheme.typography.bodySmall,
+            maxLines = 2,
         )
     }
 }
 
 @Composable
 private fun DeviceScreen(ble: BleManager) {
-    AppLog.t(TAG, "DeviceScreen()")
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("Status: ${ble.status}", style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(8.dp))
@@ -379,7 +400,6 @@ private fun DeviceScreen(ble: BleManager) {
 
 @Composable
 private fun DeviceRow(device: BleDevice, connected: Boolean, onClick: () -> Unit) {
-    AppLog.t(TAG, "DeviceRow(${device.address}, connected=$connected)")
     Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -446,7 +466,6 @@ private fun LightsScreen(
     scope: CoroutineScope,
     store: SettingsStore,
 ) {
-    AppLog.t(TAG, "LightsScreen()")
     val connected = ble.connectedDevice != null
     var brightness by rememberSaveable { mutableStateOf(60) }
     var speed by rememberSaveable { mutableStateOf(50) }
@@ -590,7 +609,6 @@ private fun ColorScreen(
     scope: CoroutineScope,
     store: SettingsStore,
 ) {
-    AppLog.t(TAG, "ColorScreen()")
     val connected = ble.connectedDevice != null
     var red by rememberSaveable { mutableStateOf(255) }
     var green by rememberSaveable { mutableStateOf(80) }
@@ -704,7 +722,6 @@ private fun ColorScreen(
                     showPicker = false
                 },
                 onLive = { r, g, b ->
-                    AppLog.t(TAG, "picker live $r,$g,$b")
                     red = r
                     green = g
                     blue = b
@@ -798,7 +815,6 @@ private fun SequenceScreen(
     scope: CoroutineScope,
     store: SettingsStore,
 ) {
-    AppLog.t(TAG, "SequenceScreen()")
     val connected = ble.connectedDevice != null
     var defaultDwell by rememberSaveable { mutableStateOf(800) }
     var fadeMs by rememberSaveable { mutableStateOf(0) }
@@ -859,6 +875,9 @@ private fun SequenceScreen(
         selected = sequence.lastIndex
         persistSequence()
         sendSequencePreview()
+        if (player.playing) {
+            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+        }
     }
 
     fun setStepColor(index: Int, argb: Int) {
@@ -868,6 +887,9 @@ private fun SequenceScreen(
         selected = index
         persistSequence()
         sendSequencePreview()
+        if (player.playing) {
+            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+        }
     }
 
     Column(
@@ -1043,38 +1065,72 @@ private fun SequenceScreen(
                 Text("Clear")
             }
         }
-        val heldMs = if (selected in sequence.indices) sequence[selected].dwellMs.toInt() else defaultDwell
+        HorizontalDivider()
+        Text("Timing", style = MaterialTheme.typography.titleSmall)
+        val totalMs = sequence.sumOf { it.dwellMs }.toInt()
         Text(
-            if (selected in sequence.indices) "Hold time for the selected step" else "Hold time for new colors",
+            if (sequence.isEmpty()) {
+                "Add colors above to build the sequence."
+            } else {
+                "Cycle ${holdText(totalMs)} across ${sequence.size} colors. " +
+                    "Each step's hold is shown on the selected line above."
+            },
             style = MaterialTheme.typography.bodySmall,
         )
+        if (selected in sequence.indices) {
+            val stepMs = sequence[selected].dwellMs.toInt()
+            LabeledSlider(
+                label = "Hold step ${selected + 1}: ${holdText(stepMs)}",
+                value = holdToSlider(stepMs),
+                range = 0f..1f,
+                enabled = true,
+                onChange = { value ->
+                    sequence[selected] = sequence[selected].copy(dwellMs = sliderToHold(value).toLong())
+                },
+                onFinished = {
+                    AppLog.d(TAG, "step $selected dwell ${sequence[selected].dwellMs}")
+                    persistSequence()
+                    sendSequencePreview()
+                    if (player.playing) {
+                        player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    }
+                },
+            )
+            OutlinedButton(onClick = {
+                val v = sequence[selected].dwellMs
+                AppLog.d(TAG, "apply step hold $v to all")
+                defaultDwell = v.toInt()
+                for (i in sequence.indices) {
+                    sequence[i] = sequence[i].copy(dwellMs = v)
+                }
+                scope.launch { store.setDwell(defaultDwell) }
+                persistSequence()
+                sendSequencePreview()
+                if (player.playing) {
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                }
+            }) {
+                Text("Use this hold for every step")
+            }
+        }
         LabeledSlider(
-            label = "${holdText(heldMs)} on each color",
-            value = holdToSlider(heldMs),
+            label = "Set every color to ${holdText(defaultDwell)}",
+            value = holdToSlider(defaultDwell),
             range = 0f..1f,
             enabled = true,
             onChange = { value ->
                 val v = sliderToHold(value)
-                if (selected in sequence.indices) {
-                    sequence[selected] = sequence[selected].copy(dwellMs = v.toLong())
-                } else {
-                    defaultDwell = v
-                    for (i in sequence.indices) {
-                        sequence[i] = sequence[i].copy(dwellMs = v.toLong())
-                    }
+                defaultDwell = v
+                for (i in sequence.indices) {
+                    sequence[i] = sequence[i].copy(dwellMs = v.toLong())
                 }
             },
             onFinished = {
-                if (selected in sequence.indices) {
-                    AppLog.d(TAG, "step $selected dwell ${sequence[selected].dwellMs}")
-                } else {
-                    AppLog.d(TAG, "default dwell $defaultDwell")
-                    scope.launch { store.setDwell(defaultDwell) }
-                }
+                AppLog.d(TAG, "default dwell $defaultDwell")
+                scope.launch { store.setDwell(defaultDwell) }
                 persistSequence()
                 sendSequencePreview()
                 if (player.playing) {
-                    AppLog.d(TAG, "restart sequence from step ${player.currentIndex}")
                     player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
                 }
             },
@@ -1178,8 +1234,14 @@ private fun ClockScreen(ble: BleManager) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            "The strip runs its own clock. Timers only fire after it matches your phone. " +
-                "Sending timers sets the clock too, so this is only needed on its own.",
+            "The strip runs its own clock. It is set automatically when the app connects, when the " +
+                "app comes back to the foreground, and whenever you send timers. You should not need " +
+                "this button.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "Use it if the timer fired at the wrong time after the phone's clock changed or the " +
+                "strip sat unplugged.",
             style = MaterialTheme.typography.bodySmall,
         )
         Button(
@@ -1198,7 +1260,10 @@ private fun ClockScreen(ble: BleManager) {
             },
             enabled = connected,
         ) {
-            Text("Send the phone's time to the strip")
+            Text("Send the phone's time now")
+        }
+        ble.lastWriteSentAt?.let {
+            Text("Last frame sent at $it", style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -1222,7 +1287,6 @@ private fun AppNavigationBar(selected: Int, onSelect: (Int) -> Unit) {
 
 @Composable
 private fun LogScreen() {
-    AppLog.t(TAG, "LogScreen()")
     val listState = rememberLazyListState()
     val count = AppLog.lines.size
     LaunchedEffect(count) {
@@ -1266,7 +1330,6 @@ private fun LabeledSlider(
         Slider(
             value = value,
             onValueChange = {
-                AppLog.t(TAG, "slider $label -> $it")
                 onChange(it)
             },
             onValueChangeFinished = {
@@ -1457,7 +1520,6 @@ private fun ColorPickerDialog(
 
 @Composable
 private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: SettingsStore) {
-    AppLog.t(TAG, "CalibrateScreen()")
     val connected = ble.connectedDevice != null
     var redGain by rememberSaveable { mutableStateOf(1f) }
     var greenGain by rememberSaveable { mutableStateOf(1f) }
@@ -2016,7 +2078,6 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
 private val weekdayLabels = listOf("M", "T", "W", "T", "F", "S", "S")
 @Composable
 private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsStore) {
-    AppLog.t(TAG, "TimerScreen()")
     val connected = ble.connectedDevice != null
     var onEnabled by rememberSaveable { mutableStateOf(false) }
     var onHour by rememberSaveable { mutableStateOf(8) }
@@ -2057,8 +2118,8 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     // Reconnect resend now lives in OpenLotusApp so it runs on every tab.
 
     // Send the timer frames shortly after the last change. Debounced rather than
-    // throttled so the final slider value always lands. The clock is only sent
-    // from the button and on reconnect, so a slider drag does not spam it.
+    // throttled so the final slider value always lands. The clock is sent on
+    // connect, on foreground and from the button, not on every slider tick.
     fun sendTimers() {
         if (!connected) return
         timerJob?.cancel()
@@ -2088,6 +2149,26 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         }
     }
 
+    // Rewrite one timer and read it back. Making it the last write means the
+    // readback is about this timer, which the strip only returns one at a time.
+    fun verifyTimer(on: Boolean) {
+        if (!connected) return
+        val hour = if (on) onHour else offHour
+        val minute = if (on) onMinute else offMinute
+        val enabled = if (on) onEnabled else offEnabled
+        val weeks = if (on) onWeeks else offWeeks
+        AppLog.d(TAG, "verify timer ${if (on) "on" else "off"} $hour:$minute")
+        ble.send(Commands.schedule(hour, minute, 0, if (on) 0 else 1, weeksWithEnable(enabled, weeks)))
+        stampSent()
+        scope.launch {
+            // The read can land while the write is still in flight, so try twice.
+            repeat(2) {
+                delay(700)
+                ble.readState()
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2101,13 +2182,13 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         Text("Timer", style = MaterialTheme.typography.titleSmall)
         Text(
             "The strip keeps and runs these two times itself, so they still fire when the phone is away. " +
-                "Pick your days, then send once. Sending also sets the strip's clock. " +
-                "Changing color or mode does not clear the timers. They only switch power on and off, " +
-                "they do not restore a color.",
+                "Pick your days, then send once. The clock is set automatically when the app connects or " +
+                "comes back to the foreground, and whenever you send timers.",
             style = MaterialTheme.typography.bodySmall,
         )
         Text(
-            "The strip clock is under More, Strip clock. The timer needs that time to fire.",
+            "Changing color or mode does not clear the timers. They only switch power on and off, " +
+                "they do not restore a color.",
             style = MaterialTheme.typography.bodySmall,
         )
         TimerEditor(
@@ -2178,18 +2259,102 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
         ) {
             Text("Send timers and clock")
         }
-        if (lastSentAt.isNotEmpty()) {
-            Text("Sent to strip at $lastSentAt", style = MaterialTheme.typography.bodySmall)
+        ble.lastWriteSentAt?.let {
+            Text("Last frame sent at $it", style = MaterialTheme.typography.bodySmall)
         }
-        val stripSummary = ble.stripTimerSummary
-        if (stripSummary != null) {
-            Text("Strip reports: $stripSummary", style = MaterialTheme.typography.bodySmall)
-        } else if (connected) {
+
+        HorizontalDivider()
+        Text("Delivery", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "A completed write only means the frame left the phone; the strip does not acknowledge " +
+                "colors or timers. The readback is the real confirmation, and the strip " +
+                "returns one timer per read, so use Check to confirm each one.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        TimerStatus(
+            title = "Turn on timer",
+            hour = onHour,
+            minute = onMinute,
+            weeks = onWeeks,
+            enabled = onEnabled,
+            sentAt = lastSentAt,
+            readback = ble.stripOnTimerSummary,
+            connected = connected,
+            onCheck = { verifyTimer(true) },
+        )
+        TimerStatus(
+            title = "Turn off timer",
+            hour = offHour,
+            minute = offMinute,
+            weeks = offWeeks,
+            enabled = offEnabled,
+            sentAt = lastSentAt,
+            readback = ble.stripOffTimerSummary,
+            connected = connected,
+            onCheck = { verifyTimer(false) },
+        )
+        OutlinedButton(
+            onClick = {
+                AppLog.d(TAG, "read state pressed")
+                ble.readState()
+            },
+            enabled = connected,
+        ) {
+            Text("Read state from strip")
+        }
+    }
+}
+
+@Composable
+private fun TimerStatus(
+    title: String,
+    hour: Int,
+    minute: Int,
+    weeks: Int,
+    enabled: Boolean,
+    sentAt: String,
+    readback: String?,
+    connected: Boolean,
+    onCheck: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
             Text(
-                "Waiting for the strip's timer readback, it arrives on the keepalive read.",
+                "Set to %02d:%02d, %s, %s".format(
+                    hour,
+                    minute,
+                    weekdaysText(weeks),
+                    if (enabled) "enabled" else "off",
+                ),
                 style = MaterialTheme.typography.bodySmall,
             )
+            Text(
+                if (sentAt.isEmpty()) "Not sent in this session yet" else "Sent at $sentAt, the Bluetooth stack reported the write as sent",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                readback?.let { "Strip reports: $it" } ?: "No readback for this timer yet",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedButton(onClick = onCheck, enabled = connected) {
+                Text("Check this timer")
+            }
         }
+    }
+}
+
+private fun weekdaysText(weeks: Int): String {
+    val bits = weeks and 0x7F
+    return when (bits) {
+        0x7F -> "every day"
+        0 -> "no days"
+        else -> listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+            .filterIndexed { index, _ -> (bits and (1 shl index)) != 0 }
+            .joinToString(", ")
     }
 }
 
@@ -2274,7 +2439,6 @@ private fun weeksWithEnable(enabled: Boolean, weeks: Int): Int {
 
 @Composable
 private fun PermissionBanner(onRequest: () -> Unit, onSettings: () -> Unit) {
-    AppLog.t(TAG, "PermissionBanner()")
     Column(
         modifier = Modifier
             .fillMaxWidth()
