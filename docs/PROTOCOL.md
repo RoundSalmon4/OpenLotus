@@ -13,10 +13,18 @@ notify characteristic at `0000fff4` that sends `12 13 14` on connect and then
 stays quiet.
 
 A second session in a dark room confirmed the timer and mapped the rest. The
-timer fires to the minute. The "color temperature" frame is not a warm/cold
-balance on this unit: its first byte drives green and its second a cool white.
-Pin order does nothing, and the mic command only switches phone audio streaming
-(the strip has no microphone of its own), so all three stay out of the app.
+timer fires to the minute. Pin order did nothing on this unit. The mic command
+only switched phone audio streaming and the unit has no microphone of its own.
+The warm/cold observation from that session used the community frame that is now
+known to be wrong, so it needs a retest with `7E 07 05 02 <warm> <cold> FF 00 EF`
+before it is written off.
+
+The command values, payloads, timer format and frame builder in this document
+were checked against the stock app `LotusLampX_V5.22.07.apk`
+(`com.szelk.ledlamppro`, version code 434) with REA and JADX. That is static
+evidence: it shows what the stock app sends, not what this strip accepts.
+Anything not exercised on the unit stays unverified.
+
 
 Rapid writes were steady: 250 color frames at a 20ms target were all accepted,
 with the stack throttling to about 28ms per frame. The app dwell range is 100 to
@@ -46,44 +54,105 @@ until that is seen.
 
 ## Frame
 
-Every command is 9 bytes:
+The connected path builds one 9 byte frame (`E1Achieve` in the stock app):
 
 ```
-0x7E | b1 | b2 | b3 | b4 | b5 | b6 | b7 | 0xEF
+0x7E | len | cmd | p1 | p2 | p3 | p4 | p5 | 0xEF
 ```
 
-Unused slots are usually 0xFF. The position of each argument depends on the
-command, so there is no single template. The builders in the protocol module
-spell each frame out.
+`len` is a fixed per command constant (`protocolLen(cmd)`), not the payload size and
+not a checksum. The payload fills positions 3 to 7, unused slots stay `0xFF`, and
+position 7 is `0x00` when unused. So color is `7E 07 05 03 r g b 10 EF`, exactly
+what the stock app sends and what this app sends.
+
+Multi timer commands 0x89 and 0x8a use a different builder (`E1TimerAchieve`), with
+the command at byte 1 and no length byte:
+
+```
+0x7E | cmd | params... | 0x00 | 0xEF
+```
+
+Other instruction sets exist for other products (`E2Achieve` is
+`8E len cmd params`, `E3Achieve` is `2E cmd ... 2F`). This strip uses E1.
+When a device is marked encrypted, the stock app encrypts only `ON_OFF`, `MODE`
+and `BRIGHTNESS`; the tested unit never needed that path.
+
 
 ## Commands
+
+Command values come from the stock app's `AppConstant.ElkCMD` enum. Sub command is
+the first payload byte for the `COLOR` and `MODE` families.
 
 | Action | Frame |
 | --- | --- |
 | power on | `7E 04 04 01 00 01 FF 00 EF` |
 | power off | `7E 04 04 00 00 00 FF 00 EF` |
-| brightness | `7E 04 01 <0-100> <light mode> FF FF 00 EF` |
+| brightness | `7E 04 01 <0-100> <lamp type> FF FF 00 EF` |
 | speed | `7E 04 02 <0-100> FF FF FF 00 EF` |
 | color | `7E 07 05 03 <r> <g> <b> 10 EF` |
 | color from music | `7E 07 05 03 <r> <g> <b> 20 EF` |
-| color temperature | `7E 06 05 02 <warm> <cold> FF 08 EF` |
-| single color | `7E 05 05 01 <value> FF FF 08 EF` |
-| mode | `7E 05 03 <0x80 + index> 03 FF FF 00 EF` |
+| warm and cold white | `7E 07 05 02 <warm> <cold> FF 00 EF` |
+| single color / monochrome | `7E 07 05 01 <value> FF FF 00 EF` |
+| mode | `7E 05 03 <0x80..> 03 FF FF 00 EF` |
+| mic rhythm mode | `7E 05 03 <0x80..0x83> 04 FF FF 00 EF` |
+| music rhythm mode | `7E 05 03 <0x80..0x83> 05 FF FF 00 EF` |
 | pin order | `7E 06 81 <r pin> <g pin> <b pin> FF 00 EF` |
 | mic sensitivity | `7E 04 06 <0-100> FF FF FF 00 EF` |
 | mic on/off | `7E 04 07 <0 or 1> FF FF FF 00 EF` |
 | clock | `7E 07 83 <h> <m> <s> <weekday, 0=Sun> FF EF` |
 | timer on/off | `7E 08 82 <h> <m> <s> <0 on, 1 off> <weekdays> EF` |
+| multi timer read | `7E 8A 00 00 EF` |
+| multi timer set | `7E 89 <6 slots of 8 bytes> 06 00 EF` |
 
-Light mode values: 0 all, 1 RGB, 2 white, 3 color temperature, 4 laser.
+Lamp type values: 0 all, 1 RGB, 2 white, 3 color temperature, 4 laser.
+
+The stock app sends `0xFF` in the third byte of the power frame where this app
+sends `0x01`. Both are accepted by the tested strip.
+
+Warm/cold and single color were previously documented from community write ups as
+`7E 06 05 02 ... 08 EF` and `7E 05 05 01 ... 08 EF`. The stock app uses the
+standard 9 byte builder above instead. The earlier hardware check of warm/cold used
+the community frame, so its conclusion that the command is not a warm/cold balance
+is not reliable and needs a retest with this frame.
 
 ## Modes
 
-There are 29 modes. The wire value is the index plus 0x80, so they run from
-0x80 to 0x9C. Index 0 to 6 are the static colors (red, blue, green, cyan,
-yellow, purple, white). Index 7 onward are the dynamic effects: jump, cross
-fade, gradual change and strobe, in that order, ending with white strobe at
-0x9C.
+There are 54 mode values in the stock enum. This strip answered the first 29,
+`0x80` to `0x9C`. Index 0 to 6 are the static colors (red, blue, green, cyan,
+yellow, purple, white). Index 7 onward are the dynamic effects: jump, cross fade,
+gradual change and strobe, in that order, ending with white strobe at `0x9C`. The
+stock app also defines sunrise and sunset at `0x9D` and `0x9E`, working and reading
+at `0xE1` and `0xE2`, cool/warm gradients at `0xE3` to `0xE8`, and a BLEDOMB block
+at `0xC1` to `0xC5`. None of those are confirmed on this strip.
+
+## Rhythm
+
+Rhythm runs inside the strip for mic sources, and the phone supplies audio-tagged
+colors for the music source. The stock app's own guide names three sources: device
+mic, phone mic and music.
+
+- rhythm mode values: `0x80` seven color gradient, `0x81` monochrome gradient,
+  `0x82` seven color strobe, `0x83` seven color flash
+- mode sub command `4` selects the mic source, `5` selects the music source
+- sensitivity is `7E 04 06 <value> FF FF FF 00 EF`
+- the app can stream colors with the audio flag (`0x20` instead of `0x10`) while
+  a rhythm mode is active
+
+## Multi timer
+
+The stock app supports up to 6 schedules on this family, sent with the timer
+builder. Each slot is 8 bytes:
+
+```
+weekday mask + enable | hour | minute | function | instruction1 | instruction2 | instruction3 | lights
+```
+
+`lights` is `0xFF` when unset. The last payload byte is the slot count (`06`). A
+read is `7E 8A 00 00 EF`; the reply carries six slots starting at byte 2.
+
+The `function` and instruction fields select what the timer does. The stock app
+uses `function = 10` with the two-line lamp type in `instruction1`. The exact
+values this strip expects for a plain on/off schedule are not confirmed.
 
 ## Legacy dialect
 
@@ -117,6 +186,9 @@ same as the stock app's `Time.weekDay`.
 
 This came from the stock app's `TimingFragment`, which also reads the timers back
 by reading the command characteristic and parsing the same `7E 08 82 ...` frame.
+The stock app also has the 6 slot multi timer above, used by this ELK family in
+its own code. This app still uses the two single timers because multi timer
+support has not been exercised on this strip.
 Confirmed on hardware: an on timer and an off timer both fired to the minute. The
 individual weekday bits are still unverified, the test used every day.
 

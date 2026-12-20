@@ -39,9 +39,11 @@ legacy dialect worked too, so both are in. Plaintext frames were enough, no
 encryption needed. The strip's own on/off timer was confirmed too, so the timer
 tab stays. Details in docs/PROTOCOL.md.
 
-Still out of the UI, because they do nothing useful on this unit: the color
-temperature frame is not a warm/cold control here, pin order has no effect, and
-mic mode only drives phone audio streaming. Laser controls are untested.
+Still out of the UI: pin order has no effect on this unit, and mic mode only
+drives phone audio streaming. The old claim that the color temperature frame is
+not a warm/cold control came from the community frame, which the stock app does
+not use, so warm/cold needs a retest before it is written off. Laser controls are
+untested.
 
 ## Build
 
