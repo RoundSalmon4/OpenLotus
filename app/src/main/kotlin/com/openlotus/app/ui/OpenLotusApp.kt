@@ -1633,6 +1633,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
     var savedCal by remember { mutableStateOf(Calibration()) }
     // Track which patches the user has confirmed as matching
     var confirmedPatches by rememberSaveable { mutableStateOf(mutableSetOf<Int>()) }
+    // Step 2 test level. Some strips have a dim floor that cannot reach 64, so
+    // the user can pick a brighter gray instead of being stuck.
+    var dimLevel by rememberSaveable { mutableStateOf(64) }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -1677,7 +1680,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
     // Current target color based on stage
     val target: Triple<Int, Int, Int> = when (stage) {
         0 -> Triple(255, 255, 255)
-        1 -> Triple(64, 64, 64)
+        1 -> Triple(dimLevel, dimLevel, dimLevel)
         2 -> patches[patchIndex.coerceIn(0, patches.lastIndex)].target
         else -> Triple(255, 255, 255)
     }
@@ -1807,6 +1810,12 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
         )
 
         Text(
+            "For the cleanest result, set Brightness to 100% on the Lights tab first. Calibration " +
+                "stores channel strengths, brightness is applied separately.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        Text(
             "If your calibration was saved by an older version it was reset to neutral, because the " +
                 "old numbers pointed the wrong way. Running the steps once fixes it.",
             style = MaterialTheme.typography.bodySmall,
@@ -1847,23 +1856,39 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     " It cannot reach the ${clipped.joinToString(" and ")} value here, so that part is capped.",
             style = MaterialTheme.typography.bodySmall,
         )
-        OutlinedButton(
-            onClick = {
-                val next = !previewOnStrip
-                previewOnStrip = next
-                AppLog.d(TAG, "cal preview on strip $next")
-                if (next) sendTarget() else restoreSavedColor()
-            },
-            enabled = connected,
-        ) {
-            Text(if (previewOnStrip) "Stop changing the strip" else "Put this patch on the strip")
+        if (previewOnStrip) {
+            OutlinedButton(
+                onClick = {
+                    previewOnStrip = false
+                    AppLog.d(TAG, "cal preview on strip false")
+                    restoreSavedColor()
+                },
+                enabled = connected,
+            ) {
+                Text("Stop following on the strip")
+            }
+            Text(
+                "Slider changes are sent live. Leaving this tab restores your saved color.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Button(
+                onClick = {
+                    previewOnStrip = true
+                    AppLog.d(TAG, "cal preview on strip true")
+                    sendTarget()
+                },
+                enabled = connected,
+            ) {
+                Text("Send this color to the strip")
+            }
+            Text(
+                "Sends the color shown above so you can compare it with the light. After that, " +
+                    "slider changes follow live until you stop.",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
-        Text(
-            "Nothing is sent until you press that. Leaving this tab puts your saved color back.",
-            style = MaterialTheme.typography.bodySmall,
-        )
 
-        val neutral = redGain == 1f && greenGain == 1f && blueGain == 1f && gamma == 1f
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1873,7 +1898,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     scope.launch { store.setCalibration(redGain, greenGain, blueGain, gamma) }
                     stage = 3
                 },
-                enabled = connected && !neutral,
+                enabled = connected,
             ) { Text("Save calibration") }
             OutlinedButton(
                 onClick = {
@@ -1884,6 +1909,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     gamma = 1f
                     confirmedPatches.clear()
                     applyCal()
+                    sendTarget()
                 },
             ) { Text("Reset to neutral") }
         }
@@ -1899,7 +1925,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 Text("Step 1 of 3: White balance", style = MaterialTheme.typography.titleSmall)
                 Text(
                     "A channel that looks too strong is raised here: the app then sends it less. " +
-                        "Start from neutral white and move one slider at a time.",
+                        "Press Send this color to the strip above, then move one slider at a time.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
@@ -1940,12 +1966,18 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     onFinished = { sendTarget() },
                 )
 
+                Text(
+                    "If one channel cannot be balanced out, the closest white is fine. You can run " +
+                        "calibration again later without breaking anything.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
-                        AppLog.d(TAG, "cal reset step 1")
+                        AppLog.d(TAG, "cal reset gains")
                         redGain = 1f; greenGain = 1f; blueGain = 1f
+                        applyCal()
                         sendTarget()
-                    }) { Text("Reset this step") }
+                    }) { Text("Reset gains to 1.00") }
                     Button(
                         onClick = { AppLog.d(TAG, "cal to step 2"); stage = 1 },
                         enabled = connected,
@@ -1956,10 +1988,35 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             1 -> { // Step 2: Gamma / Dim Level
                 Text("Step 2 of 3: Dim curve", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "The strip is showing a dim gray. Move gamma until it matches the patch. A higher " +
-                        "value darkens low levels, which is usually what a linear strip needs.",
+                    "Match the dim patch on screen to the light. Press Send this color to the strip " +
+                        "above to put the gray on the light. If the strip cannot go that dim, or the " +
+                        "tint will not clear, pick a brighter test level or accept the closest match " +
+                        "and continue.",
                     style = MaterialTheme.typography.bodySmall,
                 )
+
+                Text("Test level", style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(64, 96, 128, 160).forEach { level ->
+                        OutlinedButton(
+                            onClick = {
+                                AppLog.d(TAG, "cal dim level $level")
+                                dimLevel = level
+                                sendTarget()
+                            },
+                            enabled = connected,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (dimLevel == level) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                            ),
+                        ) {
+                            Text("$level")
+                        }
+                    }
+                }
 
                 LabeledSlider(
                     label = "Gamma ${"%.2f".format(gamma)} (1.00 sends values straight)",
@@ -1975,26 +2032,42 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
-                        AppLog.d(TAG, "cal reset step 2")
+                        AppLog.d(TAG, "cal reset gamma")
                         gamma = 1f
+                        applyCal()
                         sendTarget()
-                    }) { Text("Reset this step") }
+                    }) { Text("Reset gamma to 1.00") }
                     OutlinedButton(onClick = { AppLog.d(TAG, "cal back to step 1"); stage = 0 }) {
-                        Text("â† Back")
+                        Text("Back")
                     }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { AppLog.d(TAG, "cal to step 3"); patchIndex = 0; stage = 2 },
                         enabled = connected,
-                    ) { Text("Gray matches â†’") }
+                    ) { Text("Gray matches") }
+                    OutlinedButton(
+                        onClick = {
+                            AppLog.d(TAG, "cal accept closest dim")
+                            patchIndex = 0
+                            stage = 2
+                        },
+                        enabled = connected,
+                    ) { Text("Use closest match") }
                 }
             }
 
             2 -> { // Step 3: Color verification
                 Text("Step 3 of 3: Color check", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "Step through these patches, put each one on the strip and check it. Warm white and " +
-                        "amber are included because they used to drift. Adjusting a strength here is the " +
-                        "same value as step 1, so a change also fixes the others.",
+                    "Step through these patches. Use Send this color to the strip above, then Next to " +
+                        "load the next patch and send it. Adjusting a strength here is the same value " +
+                        "as step 1, so a change also fixes the others.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "If the strip cannot reach a patch, accept the closest and move on. You can redo " +
+                        "this at any time, and saving never requires every patch to match.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
@@ -2041,6 +2114,16 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     OutlinedButton(
                         onClick = { AppLog.d(TAG, "cal back to white"); stage = 0 },
                     ) { Text("Back to white") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            AppLog.d(TAG, "cal accept closest patch $patchIndex")
+                            confirmedPatches.add(patchIndex)
+                            if (patchIndex < patches.lastIndex) patchIndex += 1
+                        },
+                        enabled = connected,
+                    ) { Text("Closest possible") }
                 }
 
                 LabeledSlider(
@@ -2160,6 +2243,18 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 },
                 onFinished = { sendTarget() },
             )
+            OutlinedButton(onClick = {
+                AppLog.d(TAG, "cal reset all manual")
+                redGain = 1f
+                greenGain = 1f
+                blueGain = 1f
+                gamma = 1f
+                confirmedPatches.clear()
+                applyCal()
+                sendTarget()
+            }) {
+                Text("Reset every value to neutral")
+            }
         }
 
         val currentCal = Calibration(redGain, greenGain, blueGain, gamma)
