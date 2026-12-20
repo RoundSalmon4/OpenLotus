@@ -30,19 +30,27 @@ class BleService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val bleManager = BleManager(applicationContext).also {
-        it.onConnectionStateChange = { device ->
-            if (device != null) {
-                updateForegroundState()
-            } else {
-                // Delay stopping foreground briefly to allow reconnect attempts
-                mainHandler.postDelayed({ updateForegroundState() }, 5000L)
-            }
-        }
-    }
+    // Built in onCreate. The Service constructor runs before the base context is
+    // attached, so applicationContext is null there and a field initializer
+    // crashes with a NullPointerException.
+    private lateinit var bleManager: BleManager
 
     inner class BleBinder : Binder() {
         fun getBleManager(): BleManager = bleManager
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        bleManager = BleManager(applicationContext).also { manager ->
+            manager.onConnectionStateChange = { device ->
+                if (device != null) {
+                    updateForegroundState()
+                } else {
+                    // Delay stopping foreground briefly to allow reconnect attempts
+                    mainHandler.postDelayed({ updateForegroundState() }, 5000L)
+                }
+            }
+        }
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -63,7 +71,9 @@ class BleService : Service() {
 
     override fun onDestroy() {
         AppLog.d(TAG, "onDestroy")
-        bleManager.disconnect()
+        if (::bleManager.isInitialized) {
+            bleManager.disconnect()
+        }
         stopForeground(true)
         super.onDestroy()
     }
