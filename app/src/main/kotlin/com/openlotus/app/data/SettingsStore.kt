@@ -217,7 +217,7 @@ class SettingsStore(private val context: Context) {
             calModel = model,
             presetColors = prefs[Keys.presetColors] ?: "",
         )
-        AppLog.v(
+        AppLog.t(
             TAG,
             "loaded brightness=${settings.brightness} speed=${settings.speed} " +
                 "rgb=${settings.red},${settings.green},${settings.blue} " +

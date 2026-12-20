@@ -55,10 +55,12 @@ class BleManager(private val context: Context) {
         private const val KEEPALIVE_MS = 8000L
 
         // GATT allows one operation at a time, so writes are queued and sent one
-        // at a time. The strip rejects a write with status 201 while busy.
+        // at a time. The strip rejects a write with status 201 while busy, so the
+        // retry backs off instead of hammering it every 60ms.
         private const val MAX_QUEUED_WRITES = 16
         private const val WRITE_TIMEOUT_MS = 1200L
-        private const val WRITE_RETRY_MS = 60L
+        private const val WRITE_RETRY_MS = 120L
+        private const val MAX_WRITE_RETRY_MS = 1200L
 
         private fun isSupported(name: String?): Boolean {
             if (name.isNullOrBlank()) return false
@@ -82,11 +84,21 @@ class BleManager(private val context: Context) {
         private set
 
     /**
-     * Last timer frame the strip reported on a read, formatted for the UI.
-     * The strip echoes its stored schedule on fff3, which is the only way to
-     * see what it actually kept.
+     * What the strip reported for each timer on a read. The strip echoes its
+     * stored schedule on fff3, but returns one timer per read, so they are kept
+     * separately instead of overwriting a single summary.
      */
-    var stripTimerSummary by mutableStateOf<String?>(null)
+    var stripOnTimerSummary by mutableStateOf<String?>(null)
+        private set
+
+    var stripOffTimerSummary by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * Time of the last write the Bluetooth stack reported as sent. This is not
+     * an application level acknowledgement: the strip does not confirm colors.
+     */
+    var lastWriteSentAt by mutableStateOf<String?>(null)
         private set
 
     private var gatt: BluetoothGatt? = null
@@ -106,6 +118,7 @@ class BleManager(private val context: Context) {
     private val writeQueue = ArrayDeque<ByteArray>()
     private var writeInFlight = false
     private var writeTimeout: Runnable? = null
+    private var busyRetries = 0
 
     // GATT callbacks arrive on binder threads, so state changes are posted to
     // the main thread before they touch Compose state.
@@ -157,7 +170,37 @@ class BleManager(private val context: Context) {
             if (enabled) "enabled" else "off",
         )
         AppLog.d(TAG, "strip timer: $summary")
-        post { stripTimerSummary = summary }
+        post {
+            if (mode == 0) stripOnTimerSummary = summary else stripOffTimerSummary = summary
+        }
+    }
+
+    /**
+     * Ask the strip for its stored state now. The reply arrives as a read of the
+     * command characteristic, the same path the keepalive uses.
+     */
+    @SuppressLint("MissingPermission")
+    fun readState() {
+        post {
+            val current = gatt
+            val characteristic = writeCharacteristic
+            if (current == null || characteristic == null) {
+                AppLog.d(TAG, "read state skipped, not ready")
+                return@post
+            }
+            if (writeInFlight || writeQueue.isNotEmpty()) {
+                AppLog.d(TAG, "read state skipped, write in flight")
+                return@post
+            }
+            try {
+                val sent = current.readCharacteristic(characteristic)
+                AppLog.d(TAG, "read state requested $sent")
+            } catch (e: SecurityException) {
+                AppLog.e(TAG, "read state denied", e)
+            } catch (e: Exception) {
+                AppLog.d(TAG, "read state failed: ${e.javaClass.simpleName}")
+            }
+        }
     }
 
     // One advertisement line per device per scan. A busy area repeats the same
@@ -404,12 +447,17 @@ class BleManager(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val result = current.writeCharacteristic(characteristic, frame, type)
                 if (result != 0) {
-                    AppLog.e(TAG, "write rejected, status $result")
                     onWriteFinished()
                     if (result == 201) {
+                        // The strip is busy right after connecting. Back off so a
+                        // burst does not become a wall of rejected writes.
+                        busyRetries++
+                        val wait = (WRITE_RETRY_MS * busyRetries).coerceAtMost(MAX_WRITE_RETRY_MS)
+                        AppLog.v(TAG, "write busy, retry $busyRetries in ${wait}ms")
                         writeQueue.addFirst(frame)
-                        main.postDelayed({ pumpWrites() }, WRITE_RETRY_MS)
+                        main.postDelayed({ pumpWrites() }, wait)
                     } else {
+                        AppLog.e(TAG, "write rejected, status $result")
                         pumpWrites()
                     }
                 }
@@ -550,7 +598,16 @@ class BleManager(private val context: Context) {
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             AppLog.v(TAG, "write complete status $status, queued ${writeQueue.size}")
+            val sentAt = if (status == 0) {
+                java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            } else {
+                null
+            }
             post {
+                if (sentAt != null) {
+                    busyRetries = 0
+                    lastWriteSentAt = sentAt
+                }
                 onWriteFinished()
                 pumpWrites()
             }
