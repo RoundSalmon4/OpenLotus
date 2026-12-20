@@ -98,6 +98,8 @@ import java.util.Calendar
 import kotlin.collections.mutableSetOf
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -239,6 +241,30 @@ fun OpenLotusApp() {
         manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(s.timerOffEnabled, s.timerOffWeeks)))
     }
 
+    // Push the saved state on every connect, so the strip comes back the way it
+    // was left instead of resetting to whatever the strip kept. Power is only
+    // forced on when the app has never set it, otherwise a first connect would
+    // switch a lit strip off.
+    LaunchedEffect(connectedDevice) {
+        val manager = ble ?: return@LaunchedEffect
+        if (connectedDevice == null) return@LaunchedEffect
+        val s = store.settingsFlow.first()
+        val power = if (s.powerKnown) s.powerOn else true
+        AppLog.d(
+            TAG,
+            "connect sync power=$power known=${s.powerKnown} brightness=${s.brightness} " +
+                "mode=0x%02X rgb=${s.red},${s.green},${s.blue}".format(s.modeCode),
+        )
+        manager.send(Commands.power(power))
+        manager.send(Commands.brightness(s.brightness, LightMode.ALL))
+        val effect = Mode.entries.firstOrNull { it.code == s.modeCode && solidModeColors[it] == null }
+        if (effect != null) {
+            manager.send(Commands.mode(effect))
+        } else {
+            manager.send(ColorCal.frame(s.red, s.green, s.blue))
+        }
+    }
+
     LaunchedEffect(ble, permissionsGranted) {
         if (!permissionsGranted) return@LaunchedEffect
         if (ble?.connectedDevice != null) return@LaunchedEffect
@@ -313,6 +339,7 @@ fun OpenLotusApp() {
             )
         } else {
             val ble = ble!!
+            ConnectionBar(ble)
             when (tab) {
                 0 -> DeviceScreen(ble)
                 1 -> ControlScreen(ble, player, scope, store)
@@ -321,6 +348,26 @@ fun OpenLotusApp() {
                 else -> CalibrateScreen(ble, scope, store)
             }
         }
+    }
+}
+
+@Composable
+private fun ConnectionBar(ble: BleManager) {
+    val device = ble.connectedDevice
+    val dotColor = if (device != null) Color(0xFF2E7D32) else MaterialTheme.colorScheme.outline
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(dotColor))
+        Text(
+            if (device != null) "Connected to ${device.name}" else ble.status,
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 
@@ -389,7 +436,38 @@ private val sequenceSaver = listSaver<MutableList<SequenceStep>, Int>(
 )
 
 
-private fun sendCal(ble: BleManager, r:Int,g:Int,b:Int){ val (cr,cg,cb)=ColorCal.apply(r,g,b); ble.send(Commands.color(cr,cg,cb)) }
+private fun sendCal(ble: BleManager, r: Int, g: Int, b: Int) {
+    val (dr, dg, db) = ColorCal.drive(r, g, b)
+    ble.send(Commands.color(dr, dg, db))
+}
+
+// Solid modes are just fixed colors, so they go out through the calibrated
+// color path. Sending the firmware color mode instead would skip calibration
+// and leave the strip brighter and more green than the app shows.
+private val solidModeColors: Map<Mode, Int> = mapOf(
+    Mode.STATIC_RED to AndroidColor.rgb(255, 0, 0),
+    Mode.STATIC_GREEN to AndroidColor.rgb(0, 255, 0),
+    Mode.STATIC_BLUE to AndroidColor.rgb(0, 0, 255),
+    Mode.STATIC_CYAN to AndroidColor.rgb(0, 255, 255),
+    Mode.STATIC_YELLOW to AndroidColor.rgb(255, 255, 0),
+    Mode.STATIC_PURPLE to AndroidColor.rgb(160, 0, 255),
+    Mode.STATIC_WHITE to AndroidColor.rgb(255, 255, 255),
+)
+
+private fun holdText(ms: Int): String = when {
+    ms < 1000 -> "$ms ms"
+    ms < 60000 -> "%.1f s".format(ms / 1000f)
+    else -> "%d min".format(ms / 60000)
+}
+
+// The hold slider is logarithmic so the common half second to five second
+// range is usable instead of squeezed into the first pixels.
+private fun holdToSlider(ms: Int): Float =
+    (ln(ms.coerceIn(100, 60000) / 100.0) / ln(600.0)).toFloat().coerceIn(0f, 1f)
+
+private fun sliderToHold(fraction: Float): Int =
+    (100.0 * 600.0.pow(fraction.toDouble())).roundToInt().coerceIn(100, 60000)
+
 @Composable
 private fun ControlScreen(
     ble: BleManager,
@@ -405,13 +483,17 @@ private fun ControlScreen(
     var green by rememberSaveable { mutableStateOf(80) }
     var blue by rememberSaveable { mutableStateOf(0) }
     var defaultDwell by rememberSaveable { mutableStateOf(800) }
+    var fadeMs by rememberSaveable { mutableStateOf(0) }
     var selected by rememberSaveable { mutableStateOf(-1) }
     val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
     var powerOn by rememberSaveable { mutableStateOf(false) }
+    var modeCode by rememberSaveable { mutableStateOf(0) }
     var seeded by rememberSaveable { mutableStateOf(false) }
     var showWheel by rememberSaveable { mutableStateOf(false) }
     var wheelForStep by rememberSaveable { mutableStateOf(-1) }
     var showPresetEditor by rememberSaveable { mutableStateOf(false) }
+    var showRgb by rememberSaveable { mutableStateOf(false) }
+    var showClock by rememberSaveable { mutableStateOf(false) }
     val presetColors = remember { mutableStateListOf<Int>() }
     var lastWheelSend by remember { mutableStateOf(0L) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
@@ -426,7 +508,11 @@ private fun ControlScreen(
         green = loaded.green
         blue = loaded.blue
         defaultDwell = loaded.dwellMs
-        powerOn = loaded.powerOn
+        fadeMs = loaded.fadeMs
+        // Until the switch has been touched the app has no power state of its
+        // own, and the connect sync turns the strip on, so show it as on.
+        powerOn = loaded.powerOn || !loaded.powerKnown
+        modeCode = loaded.modeCode
         selected = -1
         sequence.clear()
         sequence.addAll(jsonToSequence(loaded.sequenceJson).map { SequenceStep(it.first, it.second.toLong()) })
@@ -459,6 +545,35 @@ private fun ControlScreen(
         }
     }
 
+    // One path for every color the user picks, so the built in effect state is
+    // cleared and the saved color always matches what is on the strip.
+    fun pickColor(r: Int, g: Int, b: Int) {
+        red = r
+        green = g
+        blue = b
+        modeCode = 0
+        player.stop()
+        sendCal(ble, r, g, b)
+        scope.launch {
+            store.setColor(r, g, b)
+            store.setModeCode(0)
+        }
+    }
+
+    fun applyMode(mode: Mode) {
+        val solid = solidModeColors[mode]
+        if (solid != null) {
+            AppLog.d(TAG, "mode ${mode.name} as color")
+            pickColor(AndroidColor.red(solid), AndroidColor.green(solid), AndroidColor.blue(solid))
+        } else {
+            AppLog.d(TAG, "mode ${mode.name} (0x%02X)".format(mode.code))
+            player.stop()
+            modeCode = mode.code
+            ble.send(Commands.mode(mode))
+            scope.launch { store.setModeCode(mode.code) }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -467,11 +582,18 @@ private fun ControlScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!connected) {
-            Text("Connect to a strip first.", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "No strip connected. Open the Devices tab, tap your strip, then come back here.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Power", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                if (powerOn) "Power is on" else "Power is off",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
             Switch(
                 checked = powerOn,
                 onCheckedChange = { on ->
@@ -485,7 +607,7 @@ private fun ControlScreen(
         }
 
         LabeledSlider(
-            label = "Brightness $brightness",
+            label = "Brightness $brightness%",
             value = brightness.toFloat(),
             range = 0f..100f,
             enabled = connected,
@@ -498,7 +620,7 @@ private fun ControlScreen(
         )
 
         LabeledSlider(
-            label = "Effect speed $speed",
+            label = "Effect speed $speed%",
             value = speed.toFloat(),
             range = 0f..100f,
             enabled = connected,
@@ -509,25 +631,49 @@ private fun ControlScreen(
                 scope.launch { store.setSpeed(speed) }
             },
         )
+        Text(
+            "Speed only changes the animated effects. A solid color and the sequence ignore it.",
+            style = MaterialTheme.typography.bodySmall,
+        )
 
         HorizontalDivider()
         Text("Color", style = MaterialTheme.typography.titleSmall)
+        // Show the color the strip will actually produce, not the numbers the
+        // sliders hold, so a color calibration cannot reach is visible.
+        val achievedColor = ColorCal.packed(red, green, blue)
+        val clipped = ColorCal.clippedChannels(red, green, blue)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
+                .height(44.dp)
                 .clip(MaterialTheme.shapes.small)
-                .background(Color(AndroidColor.rgb(red, green, blue)))
+                .background(Color(achievedColor))
                 .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small)
                 .clickable {
                     AppLog.d(TAG, "open color wheel")
                     showWheel = true
-                }
-        )
-        Text(
-            "Tap the swatch for a color wheel, or use the sliders.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                hex(achievedColor),
+                color = if (AndroidColor.red(achievedColor) + AndroidColor.green(achievedColor) + AndroidColor.blue(achievedColor) > 380) Color.Black else Color.White,
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
+        if (clipped.isEmpty()) {
+            Text(
+                "Tap the swatch to pick a color. This is what the strip will show.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Text(
+                "Picked ${hex(AndroidColor.rgb(red, green, blue))}, but the strip cannot reach it: " +
+                    "the ${clipped.joinToString(" and ")} channel tops out lower at this brightness. " +
+                    "It will show the color above instead. Fix it in Calibrate or pick a less saturated color.",
+                style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.error),
+            )
+        }
         if (showWheel) {
             val editingStep = wheelForStep in sequence.indices
             ColorWheelDialog(
@@ -543,16 +689,11 @@ private fun ControlScreen(
                         persistSequence()
                         if (player.playing) {
                             AppLog.d(TAG, "restart sequence from step ${player.currentIndex}")
-                            player.start(scope, sequence.toList(), player.currentIndex)
+                            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
                         }
                     } else {
                         AppLog.d(TAG, "wheel color $r,$g,$b")
-                        red = r
-                        green = g
-                        blue = b
-                        player.stop()
-                        sendCal(ble, r, g, b)
-                        scope.launch { store.setColor(r, g, b) }
+                        pickColor(r, g, b)
                     }
                     showWheel = false
                     wheelForStep = -1
@@ -566,6 +707,7 @@ private fun ControlScreen(
                         red = r
                         green = g
                         blue = b
+                        modeCode = 0
                     }
                     if (connected) {
                         val now = System.currentTimeMillis()
@@ -588,66 +730,27 @@ private fun ControlScreen(
                 currentRgb = { AndroidColor.rgb(red, green, blue) },
             )
         }
-        LabeledSlider("Red $red", red.toFloat(), 0f..255f, connected, { red = it.toInt() }, {
-            AppLog.d(TAG, "color $red,$green,$blue")
-            player.stop()
-            sendCal(ble,red,green,blue)
-            scope.launch { store.setColor(red,green,blue) }
-        })
-        LabeledSlider("Green $green", green.toFloat(), 0f..255f, connected, { green = it.toInt() }, {
-            AppLog.d(TAG, "color $red,$green,$blue")
-            player.stop()
-            sendCal(ble,red,green,blue)
-            scope.launch { store.setColor(red,green,blue) }
-        })
-        LabeledSlider("Blue $blue", blue.toFloat(), 0f..255f, connected, { blue = it.toInt() }, {
-            AppLog.d(TAG, "color $red,$green,$blue")
-            player.stop()
-            sendCal(ble,red,green,blue)
-            scope.launch { store.setColor(red,green,blue) }
-        })
 
-        HorizontalDivider()
-        Text("Modes", style = MaterialTheme.typography.titleSmall)
-        Mode.entries.chunked(3).forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                row.forEach { mode ->
-                    OutlinedButton(
-                        onClick = {
-                            AppLog.d(TAG, "mode ${mode.name} (0x%02X)".format(mode.code))
-                            player.stop()
-                            ble.send(Commands.mode(mode))
-                        },
-                        enabled = connected,
-                        modifier = Modifier.weight(1f).height(44.dp),
-                    ) {
-                        Text(modeLabel(mode), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider()
-        Text("Color sequence", style = MaterialTheme.typography.titleSmall)
-        Text(
-            "Tap presets to add them, then tap a swatch to give it its own hold time.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        // Presets used to add a color to the sequence when tapped, which read as
+        // broken. A tap now sets the color, and the sequence has its own button.
+        Text("Quick colors", style = MaterialTheme.typography.bodySmall)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
             items(presetColors.size) { i ->
                 val argb = presetColors[i]
+                val shown = ColorCal.packed(argb)
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(32.dp)
                         .clip(CircleShape)
-                        .background(Color(argb))
+                        .background(Color(shown))
                         .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
                         .clickable {
-                            AppLog.d(TAG, "sequence add preset ${hex(argb)}")
-                            sequence.add(SequenceStep(argb, defaultDwell.toLong()))
-                            selected = sequence.lastIndex
-                            persistSequence()
-                            sendSequencePreview()
+                            AppLog.d(TAG, "preset apply ${hex(argb)}")
+                            pickColor(
+                                AndroidColor.red(argb),
+                                AndroidColor.green(argb),
+                                AndroidColor.blue(argb),
+                            )
                         },
                 )
             }
@@ -657,7 +760,7 @@ private fun ControlScreen(
                 AppLog.d(TAG, "open preset editor")
                 showPresetEditor = true
             }) {
-                Text("Edit presets")
+                Text("Edit quick colors")
             }
             OutlinedButton(onClick = {
                 val argb = AndroidColor.rgb(red, green, blue)
@@ -665,9 +768,71 @@ private fun ControlScreen(
                 presetColors.add(argb)
                 scope.launch { store.setPresetColors(presetsToJson(presetColors)) }
             }) {
-                Text("Add current as preset")
+                Text("Save current")
             }
         }
+
+        OutlinedButton(onClick = { showRgb = !showRgb }) {
+            Text(if (showRgb) "Hide RGB sliders" else "Fine tune red, green, blue")
+        }
+        if (showRgb) {
+            Text(
+                "These are the values you picked, before calibration. The swatch above shows what " +
+                    "reaches the strip.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            LabeledSlider("Red $red", red.toFloat(), 0f..255f, connected, { red = it.toInt() }, {
+                AppLog.d(TAG, "color $red,$green,$blue")
+                pickColor(red, green, blue)
+            })
+            LabeledSlider("Green $green", green.toFloat(), 0f..255f, connected, { green = it.toInt() }, {
+                AppLog.d(TAG, "color $red,$green,$blue")
+                pickColor(red, green, blue)
+            })
+            LabeledSlider("Blue $blue", blue.toFloat(), 0f..255f, connected, { blue = it.toInt() }, {
+                AppLog.d(TAG, "color $red,$green,$blue")
+                pickColor(red, green, blue)
+            })
+        }
+
+        HorizontalDivider()
+        Text("Strip effects", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "Solid colors are sent as colors, so calibration applies and the strip shows them as " +
+                "they look above. The animated effects run inside the strip and use its own colors.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Mode.entries.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                row.forEach { mode ->
+                    val solid = solidModeColors.containsKey(mode)
+                    OutlinedButton(
+                        onClick = { applyMode(mode) },
+                        enabled = connected,
+                        modifier = Modifier.weight(1f).height(44.dp),
+                    ) {
+                        Text(
+                            if (solid) modeLabel(mode).removePrefix("Static ") else modeLabel(mode),
+                            style = MaterialTheme.typography.labelSmall,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+        }
+        if (modeCode != 0) {
+            Mode.entries.firstOrNull { it.code == modeCode }?.let {
+                Text("Running ${modeLabel(it)} on the strip.", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        HorizontalDivider()
+        Text("Color sequence", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "Build a list of colors, then play it from the phone. Hold and fade come from the app, " +
+                "so the sequence stops if the link drops.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = {
                 val argb = AndroidColor.rgb(red, green, blue)
@@ -692,7 +857,7 @@ private fun ControlScreen(
         val nowPlaying = if (player.playing) sequence.getOrNull(player.currentIndex)?.color else null
         Text(
             if (nowPlaying != null) {
-                "Now playing ${hex(nowPlaying)} at step ${player.currentIndex + 1} of ${sequence.size}"
+                "Playing step ${player.currentIndex + 1} of ${sequence.size}, ${hex(ColorCal.packed(nowPlaying))}"
             } else {
                 "Not playing"
             },
@@ -710,7 +875,7 @@ private fun ControlScreen(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(CircleShape)
-                            .background(Color(step.color))
+                            .background(Color(ColorCal.packed(step.color)))
                             .border(
                                 width = when {
                                     active -> 3.dp
@@ -734,7 +899,8 @@ private fun ControlScreen(
         }
         Text(
             if (selected in sequence.indices) {
-                "Selected step ${selected + 1}: ${hex(sequence[selected].color)} held ${sequence[selected].dwellMs}ms"
+                "Selected step ${selected + 1}: ${hex(ColorCal.packed(sequence[selected].color))}, " +
+                    "held ${holdText(sequence[selected].dwellMs.toInt())}"
             } else {
                 "No step selected"
             },
@@ -788,17 +954,18 @@ private fun ControlScreen(
                 Text("Clear")
             }
         }
+        val heldMs = if (selected in sequence.indices) sequence[selected].dwellMs.toInt() else defaultDwell
+        Text(
+            if (selected in sequence.indices) "Hold time for the selected step" else "Hold time for new colors",
+            style = MaterialTheme.typography.bodySmall,
+        )
         LabeledSlider(
-            label = if (selected in sequence.indices) {
-                "Hold selected color ${sequence[selected].dwellMs}ms"
-            } else {
-                "Hold for new colors ${defaultDwell}ms"
-            },
-            value = (if (selected in sequence.indices) sequence[selected].dwellMs else defaultDwell.toLong()).toFloat(),
-            range = 100f..3000f,
+            label = "${holdText(heldMs)} on each color",
+            value = holdToSlider(heldMs),
+            range = 0f..1f,
             enabled = true,
             onChange = { value ->
-                val v = value.toInt()
+                val v = sliderToHold(value)
                 if (selected in sequence.indices) {
                     sequence[selected] = sequence[selected].copy(dwellMs = v.toLong())
                 } else {
@@ -819,14 +986,33 @@ private fun ControlScreen(
                 sendSequencePreview()
                 if (player.playing) {
                     AppLog.d(TAG, "restart sequence from step ${player.currentIndex}")
-                    player.start(scope, sequence.toList(), player.currentIndex)
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                }
+            },
+        )
+        Text(
+            "Fade softens every change by sending the in-between colors from the phone. " +
+                "Leave it at 0 for a hard cut.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        LabeledSlider(
+            label = "Fade ${if (fadeMs <= 0) "off" else holdText(fadeMs)}",
+            value = fadeMs.toFloat(),
+            range = 0f..1000f,
+            enabled = true,
+            onChange = { fadeMs = it.toInt() },
+            onFinished = {
+                AppLog.d(TAG, "fade $fadeMs")
+                scope.launch { store.setFade(fadeMs) }
+                if (player.playing) {
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
                 }
             },
         )
         Button(
             onClick = {
                 AppLog.d(TAG, "sequence button, playing=${player.playing}, steps=${sequence.size}")
-                player.toggle(scope, sequence.toList(), 0)
+                player.toggle(scope, sequence.toList(), 0, fadeMs.toLong())
             },
             enabled = player.playing || (connected && sequence.isNotEmpty()),
         ) {
@@ -836,27 +1022,40 @@ private fun ControlScreen(
         HorizontalDivider()
         OutlinedButton(
             onClick = {
-                val now = Calendar.getInstance()
-                val weekday = now.get(Calendar.DAY_OF_WEEK) - 1
-                AppLog.d(TAG, "sync clock pressed, weekday $weekday")
-                ble.send(
-                    Commands.systemTime(
-                        now.get(Calendar.HOUR_OF_DAY),
-                        now.get(Calendar.MINUTE),
-                        now.get(Calendar.SECOND),
-                        weekday,
-                    )
-                )
+                AppLog.d(TAG, "clock toggle $showClock")
+                showClock = !showClock
             },
             enabled = connected,
         ) {
-            Text("Sync strip clock")
+            Text(if (showClock) "Hide clock" else "Set the strip clock")
         }
-        Text(
-            "The strip runs its own clock. Timers only fire correctly after this is set. " +
-                "Sending timers sets the clock too.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        if (showClock) {
+            val now = Calendar.getInstance()
+            Text(
+                "Strip time is %02d:%02d. Timers only fire after this matches your phone.".format(
+                    now.get(Calendar.HOUR_OF_DAY),
+                    now.get(Calendar.MINUTE),
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Button(
+                onClick = {
+                    val current = Calendar.getInstance()
+                    val weekday = current.get(Calendar.DAY_OF_WEEK) - 1
+                    AppLog.d(TAG, "sync clock pressed, weekday $weekday")
+                    ble.send(
+                        Commands.systemTime(
+                            current.get(Calendar.HOUR_OF_DAY),
+                            current.get(Calendar.MINUTE),
+                            current.get(Calendar.SECOND),
+                            weekday,
+                        )
+                    )
+                },
+            ) {
+                Text("Send phone time to the strip")
+            }
+        }
     }
 }
 
@@ -1135,6 +1334,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
     var previewOnStrip by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var seeded by rememberSaveable { mutableStateOf(false) }
+    // The calibration that is actually stored, so leaving the tab can undo a
+    // preview without racing the save that may still be landing.
+    var savedCal by remember { mutableStateOf(Calibration()) }
     // Track which patches the user has confirmed as matching
     var confirmedPatches by rememberSaveable { mutableStateOf(mutableSetOf<Int>()) }
 
@@ -1145,6 +1347,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
         greenGain = loaded.calGreenGain
         blueGain = loaded.calBlueGain
         gamma = loaded.calGamma
+        savedCal = Calibration(loaded.calRedGain, loaded.calGreenGain, loaded.calBlueGain, loaded.calGamma)
         AppLog.d(
             TAG,
             "cal loaded from store r=${loaded.calRedGain} g=${loaded.calGreenGain} b=${loaded.calBlueGain} gamma=${loaded.calGamma}",
@@ -1160,17 +1363,21 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
         val hint: String,
     )
 
-    // Patch definitions: name -> (target RGB, hint for adjustment)
+    // Patch definitions: the color the strip should produce and what to change
+    // when it does not match. Warm white and amber are here because they are
+    // the colors that exposed the old gain direction.
     val patches = listOf(
-        CalibrationPatch("White", Triple(255, 255, 255), "Adjust white balance in Step 1"),
-        CalibrationPatch("Gray", Triple(128, 128, 128), "Adjust gamma in Step 2"),
-        CalibrationPatch("Red", Triple(255, 0, 0), "If too orange: lower green. If too pink: lower blue."),
-        CalibrationPatch("Green", Triple(0, 255, 0), "If too yellow: lower red. If too cyan: lower blue."),
-        CalibrationPatch("Blue", Triple(0, 0, 255), "If too cyan: lower green. If too purple: lower red."),
-        CalibrationPatch("Yellow", Triple(255, 255, 0), "If too green: lower green. If too orange: lower red."),
-        CalibrationPatch("Cyan", Triple(0, 255, 255), "If too green: lower green. If too blue: lower blue."),
-        CalibrationPatch("Magenta", Triple(255, 0, 255), "If too red: lower red. If too blue: lower blue."),
-        CalibrationPatch("Orange", Triple(255, 128, 0), "If too yellow: lower green. If too red: lower red."),
+        CalibrationPatch("White", Triple(255, 255, 255), "Raise a channel that looks too strong, lower one that is missing."),
+        CalibrationPatch("Gray", Triple(128, 128, 128), "Adjust gamma in step 2 if only the dim end is off."),
+        CalibrationPatch("Warm white", Triple(255, 190, 120), "Too green: raise green. Too pink: raise blue."),
+        CalibrationPatch("Amber", Triple(255, 128, 0), "Too yellow: raise green. Too red: raise blue."),
+        CalibrationPatch("Red", Triple(255, 0, 0), "Too orange: raise green. Too pink: raise blue."),
+        CalibrationPatch("Green", Triple(0, 255, 0), "Too yellow: raise red. Too cyan: raise blue."),
+        CalibrationPatch("Blue", Triple(0, 0, 255), "Too cyan: raise red. Too purple: raise green."),
+        CalibrationPatch("Yellow", Triple(255, 255, 0), "Too green: raise red. Too orange: raise blue."),
+        CalibrationPatch("Cyan", Triple(0, 255, 255), "Too green: raise red. Too blue: raise green."),
+        CalibrationPatch("Magenta", Triple(255, 0, 255), "Too red: raise green. Too blue: raise red."),
+        CalibrationPatch("Orange", Triple(255, 128, 0), "Too yellow: raise blue. Too red: raise green."),
     )
 
     // Current target color based on stage
@@ -1196,9 +1403,6 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
     // Whether current patch is confirmed
     val isCurrentPatchConfirmed: Boolean = confirmedPatches.contains(patchIndex)
 
-    // All patches confirmed (for enabling save)
-    val allPatchesConfirmed = confirmedPatches.size == patches.size
-
     fun applyCal() {
         ColorCal.current = Calibration(redGain, greenGain, blueGain, gamma)
     }
@@ -1212,36 +1416,21 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             TAG,
             "cal send frame=${Frame.hex(frame)} cal=${ColorCal.current} " +
                 "target=#${hex(AndroidColor.rgb(r, g, b))} " +
-                "out=#${hex(ColorCal.packed(r, g, b))}",
+                "drive=#${hex(ColorCal.drivePacked(r, g, b))} " +
+                "achieved=#${hex(ColorCal.packed(r, g, b))}",
         )
         if (connected) ble.send(frame)
     }
 
     fun restoreSavedColor() {
+        ColorCal.current = savedCal
         scope.launch {
             val s = store.settingsFlow.first()
-            ColorCal.current = Calibration(s.calRedGain, s.calGreenGain, s.calBlueGain, s.calGamma)
             if (ble.connectedDevice != null) {
                 ble.send(ColorCal.frame(s.red, s.green, s.blue))
                 AppLog.d(TAG, "cal preview off, restored color ${s.red},${s.green},${s.blue}")
             }
         }
-    }
-
-    fun nudge(scaleR: Float, scaleG: Float, scaleB: Float) {
-        redGain = (redGain * scaleR).coerceIn(0.05f, 2f)
-        greenGain = (greenGain * scaleG).coerceIn(0.05f, 2f)
-        blueGain = (blueGain * scaleB).coerceIn(0.05f, 2f)
-        sendTarget()
-    }
-
-    fun resetStep(step: Int) {
-        when (step) {
-            0 -> { redGain = 1f; greenGain = 1f; blueGain = 1f }
-            1 -> { gamma = 1f }
-            2 -> { confirmedPatches.remove(patchIndex) }
-        }
-        sendTarget()
     }
 
     // Only push a patch to the strip while the user asked for it. Entering the
@@ -1316,15 +1505,16 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
 
         Text("Calibrate the strip", style = MaterialTheme.typography.titleSmall)
         Text(
-            "This strip's red, green and blue are not even, so the same numbers can " +
-                "look wrong. You tune it once by eye here, and then every color the app " +
-                "sends, plus the sequence, is corrected to match what you picked.",
+            "The strip's red, green and blue are not even, so the same numbers look different on it. " +
+                "You tune that once by eye here, and from then on the app works backwards from the " +
+                "color you pick. Whatever color you pick, including warm white, is what the strip is " +
+                "asked to produce.",
             style = MaterialTheme.typography.bodySmall,
         )
 
         Text(
-            "Keep looking at the strip. Each step shows sliders so you can adjust " +
-                "by eye instead of tapping blindly.",
+            "If your calibration was saved by an older version it was reset to neutral, because the " +
+                "old numbers pointed the wrong way. Running the steps once fixes it.",
             style = MaterialTheme.typography.bodySmall,
         )
 
@@ -1345,28 +1535,22 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             )
         }
 
-        // Corrected preview swatch (what the strip should show after calibration)
-        val (cr, cg, cb) = ColorCal.apply(target.first, target.second, target.third)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(Color(AndroidColor.rgb(cr, cg, cb)))
-                .border(1.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.small)
-                .padding(top = 4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                "Corrected preview: ${hex(AndroidColor.rgb(cr, cg, cb))}",
-                color = if (cr + cg + cb > 380) Color.Black else Color.White,
-                style = MaterialTheme.typography.labelSmall,
-            )
+        // What the strip will actually produce for the patch, after clipping.
+        val localCal = Calibration(redGain, greenGain, blueGain, gamma)
+        val achieved = AndroidColor.rgb(
+            localCal.achieved(target.first, localCal.redGain),
+            localCal.achieved(target.second, localCal.greenGain),
+            localCal.achieved(target.third, localCal.blueGain),
+        )
+        val clipped = listOf("red", "green", "blue").filterIndexed { i, _ ->
+            val value = listOf(target.first, target.second, target.third)[i]
+            val gain = listOf(redGain, greenGain, blueGain)[i]
+            localCal.isClipped(value, gain)
         }
-
         Text(
-            "Preview color ${hex(AndroidColor.rgb(target.first, target.second, target.third))} " +
-                "goes to the strip as ${hex(ColorCal.packed(target.first, target.second, target.third))} after correction",
+            "The strip will show ${hex(achieved)} for this patch." +
+                if (clipped.isEmpty()) "" else
+                    " It cannot reach the ${clipped.joinToString(" and ")} value here, so that part is capped.",
             style = MaterialTheme.typography.bodySmall,
         )
         OutlinedButton(
@@ -1378,11 +1562,39 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             },
             enabled = connected,
         ) {
-            Text(if (previewOnStrip) "Stop showing this on the strip" else "Show this color on the strip")
+            Text(if (previewOnStrip) "Stop changing the strip" else "Put this patch on the strip")
         }
         Text(
-            "Calibration changes nothing on the strip until you show a color. " +
-                "Leaving this tab puts your saved color back.",
+            "Nothing is sent until you press that. Leaving this tab puts your saved color back.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        val neutral = redGain == 1f && greenGain == 1f && blueGain == 1f && gamma == 1f
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {
+                    applyCal()
+                    savedCal = ColorCal.current
+                    AppLog.d(TAG, "save calibration r=$redGain g=$greenGain b=$blueGain gamma=$gamma")
+                    scope.launch { store.setCalibration(redGain, greenGain, blueGain, gamma) }
+                    stage = 3
+                },
+                enabled = connected && !neutral,
+            ) { Text("Save calibration") }
+            OutlinedButton(
+                onClick = {
+                    AppLog.d(TAG, "cal reset all")
+                    redGain = 1f
+                    greenGain = 1f
+                    blueGain = 1f
+                    gamma = 1f
+                    confirmedPatches.clear()
+                    applyCal()
+                },
+            ) { Text("Reset to neutral") }
+        }
+        Text(
+            "Save works from any step. The color check below is a checklist, not a gate.",
             style = MaterialTheme.typography.bodySmall,
         )
 
@@ -1390,18 +1602,18 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
 
         when (stage) {
             0 -> { // Step 1: White Balance
-                Text("Step 1 of 3: White Balance", style = MaterialTheme.typography.titleSmall)
+                Text("Step 1 of 3: White balance", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "The strip is showing white. Adjust each channel until the light looks like a clean white " +
-                        "with no color tint. The sliders show the current gain for each channel.",
+                    "A channel that looks too strong is raised here: the app then sends it less. " +
+                        "Start from neutral white and move one slider at a time.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
                 // Red gain slider
                 LabeledSlider(
-                    label = "Red gain ${"%.2f".format(redGain)} (lower if pink/red tint)",
+                    label = "Red strength ${"%.2f".format(redGain)} (raise if the white looks pink)",
                     value = redGain,
-                    range = 0.05f..2f,
+                    range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
                     enabled = connected,
                     onChange = {
                         redGain = it
@@ -1411,9 +1623,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 )
                 // Green gain slider
                 LabeledSlider(
-                    label = "Green gain ${"%.2f".format(greenGain)} (lower if green/yellow tint)",
+                    label = "Green strength ${"%.2f".format(greenGain)} (raise if the white looks green, the usual fix)",
                     value = greenGain,
-                    range = 0.05f..2f,
+                    range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
                     enabled = connected,
                     onChange = {
                         greenGain = it
@@ -1423,9 +1635,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 )
                 // Blue gain slider
                 LabeledSlider(
-                    label = "Blue gain ${"%.2f".format(blueGain)} (lower if blue/cold tint)",
+                    label = "Blue strength ${"%.2f".format(blueGain)} (raise if the white looks blue or cold)",
                     value = blueGain,
-                    range = 0.05f..2f,
+                    range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
                     enabled = connected,
                     onChange = {
                         blueGain = it
@@ -1443,22 +1655,22 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     Button(
                         onClick = { AppLog.d(TAG, "cal to step 2"); stage = 1 },
                         enabled = connected,
-                    ) { Text("White looks neutral →") }
+                    ) { Text("White looks neutral") }
                 }
             }
 
             1 -> { // Step 2: Gamma / Dim Level
-                Text("Step 2 of 3: Gamma / Dim Level", style = MaterialTheme.typography.titleSmall)
+                Text("Step 2 of 3: Dim curve", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "The strip is showing a dim gray. Adjust gamma until the brightness matches the reference patch. " +
-                        "Lower gamma = darker at low levels. Higher gamma = brighter at low levels.",
+                    "The strip is showing a dim gray. Move gamma until it matches the patch. A higher " +
+                        "value darkens low levels, which is usually what a linear strip needs.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
                 LabeledSlider(
-                    label = "Gamma ${"%.2f".format(gamma)} (shapes dim end, 1.00 is neutral)",
+                    label = "Gamma ${"%.2f".format(gamma)} (1.00 sends values straight)",
                     value = gamma,
-                    range = 0.5f..2f,
+                    range = Calibration.MIN_GAMMA..Calibration.MAX_GAMMA,
                     enabled = connected,
                     onChange = {
                         gamma = it
@@ -1483,11 +1695,12 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 }
             }
 
-            2 -> { // Step 3: Color Verification
-                Text("Step 3 of 3: Color Check", style = MaterialTheme.typography.titleSmall)
+            2 -> { // Step 3: Color verification
+                Text("Step 3 of 3: Color check", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "The strip cycles through reference colors. For each one, confirm it matches the patch " +
-                        "or adjust the relevant channel. Tap 'This matches' to mark it done.",
+                    "Step through these patches, put each one on the strip and check it. Warm white and " +
+                        "amber are included because they used to drift. Adjusting a strength here is the " +
+                        "same value as step 1, so a change also fixes the others.",
                     style = MaterialTheme.typography.bodySmall,
                 )
 
@@ -1509,15 +1722,14 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                     OutlinedButton(
                         onClick = { patchIndex = (patchIndex - 1 + patches.size) % patches.size },
                         enabled = patchIndex > 0,
-                    ) { Text("← Previous") }
+                    ) { Text("Previous") }
                     if (patchIndex < patches.lastIndex) {
                         OutlinedButton(
                             onClick = { patchIndex += 1 },
-                        ) { Text("Next →") }
+                        ) { Text("Next") }
                     }
                 }
 
-                // Confirm / Adjust buttons
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
@@ -1530,74 +1742,50 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                             ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
                         else ButtonDefaults.buttonColors(),
                     ) {
-                        Text(if (isCurrentPatchConfirmed) "✓ This matches" else "This matches")
+                        Text(if (isCurrentPatchConfirmed) "Matches, confirmed" else "This matches")
                     }
                     OutlinedButton(
                         onClick = { AppLog.d(TAG, "cal back to white"); stage = 0 },
-                    ) { Text("← Back to white") }
+                    ) { Text("Back to white") }
                 }
 
-                // Show adjustment slider for the current patch based on hint
-                // Parse hint to determine which slider to show
-                val showRedSlider = currentPatchHint.contains("lower red") || currentPatchHint.contains("too red") || currentPatchHint.contains("too pink")
-                val showGreenSlider = currentPatchHint.contains("lower green") || currentPatchHint.contains("too green") || currentPatchHint.contains("too yellow") || currentPatchHint.contains("too cyan")
-                val showBlueSlider = currentPatchHint.contains("lower blue") || currentPatchHint.contains("too blue") || currentPatchHint.contains("too purple") || currentPatchHint.contains("too cyan")
+                LabeledSlider(
+                    label = "Red strength ${"%.2f".format(redGain)}",
+                    value = redGain,
+                    range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
+                    enabled = connected,
+                    onChange = {
+                        redGain = it
+                        AppLog.d(TAG, "cal slider redGain=$redGain")
+                    },
+                    onFinished = { sendTarget() },
+                )
+                LabeledSlider(
+                    label = "Green strength ${"%.2f".format(greenGain)}",
+                    value = greenGain,
+                    range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
+                    enabled = connected,
+                    onChange = {
+                        greenGain = it
+                        AppLog.d(TAG, "cal slider greenGain=$greenGain")
+                    },
+                    onFinished = { sendTarget() },
+                )
+                LabeledSlider(
+                    label = "Blue strength ${"%.2f".format(blueGain)}",
+                    value = blueGain,
+                    range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
+                    enabled = connected,
+                    onChange = {
+                        blueGain = it
+                        AppLog.d(TAG, "cal slider blueGain=$blueGain")
+                    },
+                    onFinished = { sendTarget() },
+                )
 
-                if (showRedSlider) {
-                    LabeledSlider(
-                        label = "Red gain ${"%.2f".format(redGain)} (lower if too red/pink)",
-                        value = redGain,
-                        range = 0.05f..2f,
-                        enabled = connected,
-                        onChange = {
-                            redGain = it
-                            AppLog.d(TAG, "cal slider redGain=$redGain")
-                        },
-                        onFinished = { sendTarget() },
-                    )
-                }
-                if (showGreenSlider) {
-                    LabeledSlider(
-                        label = "Green gain ${"%.2f".format(greenGain)} (lower if too green/yellow/cyan)",
-                        value = greenGain,
-                        range = 0.05f..2f,
-                        enabled = connected,
-                        onChange = {
-                            greenGain = it
-                            AppLog.d(TAG, "cal slider greenGain=$greenGain")
-                        },
-                        onFinished = { sendTarget() },
-                    )
-                }
-                if (showBlueSlider) {
-                    LabeledSlider(
-                        label = "Blue gain ${"%.2f".format(blueGain)} (lower if too blue/cyan/purple)",
-                        value = blueGain,
-                        range = 0.05f..2f,
-                        enabled = connected,
-                        onChange = {
-                            blueGain = it
-                            AppLog.d(TAG, "cal slider blueGain=$blueGain")
-                        },
-                        onFinished = { sendTarget() },
-                    )
-                }
-
-                // Save button (enabled when all patches confirmed or user forces it)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { AppLog.d(TAG, "cal reset step 3"); confirmedPatches.clear() }) {
-                        Text("Reset all confirmations")
-                    }
-                    Button(
-                        onClick = {
-                            applyCal()
-                            AppLog.d(TAG, "save calibration r=$redGain g=$greenGain b=$blueGain gamma=$gamma")
-                            scope.launch { store.setCalibration(redGain, greenGain, blueGain, gamma) }
-                            stage = 3
-                        },
-                        enabled = connected && (allPatchesConfirmed || confirmedPatches.isNotEmpty()),
-                    ) {
-                        Text(if (allPatchesConfirmed) "All confirmed – Save" else "Save calibration (${confirmedPatches.size}/${patches.size} confirmed)")
+                        Text("Clear ${confirmedPatches.size} of ${patches.size} confirmed")
                     }
                 }
             }
@@ -1605,9 +1793,8 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             else -> { // stage == 3: Saved
                 Text("Saved", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "Done. The correction is applied to colors you pick and to the " +
-                        "sequence. Note that the built in modes and brightness are the " +
-                        "strip's own effects, so they are not corrected.",
+                    "Done. Every color you pick, every quick color and the whole sequence are sent " +
+                        "through this correction, so what you pick is what the strip shows.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Button(onClick = {
@@ -1621,7 +1808,7 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             }
         }
 
-        // Advanced manual sliders (collapsible, always available)
+        // Manual sliders (collapsible, always available)
         OutlinedButton(onClick = {
             AppLog.d(TAG, "cal advanced toggle $showAdvanced")
             showAdvanced = !showAdvanced
@@ -1630,16 +1817,15 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
         }
         if (showAdvanced) {
             Text(
-                "Manual control. Red, green and blue set how strong each channel is: " +
-                    "lower a channel if the light has too much of it. Gamma shapes the " +
-                    "dim end only, leave it at 1.00 unless the white is right but low " +
-                    "levels look off.",
+                "Same values as the steps above, in one place. Raise a channel when the strip shows " +
+                    "too much of it, because a raised strength means less of that channel is sent. " +
+                    "Gamma shapes the dim end only.",
                 style = MaterialTheme.typography.bodySmall,
             )
             LabeledSlider(
-                label = "Red level ${"%.2f".format(redGain)} (lower if pink or red tinted)",
+                label = "Red strength ${"%.2f".format(redGain)}",
                 value = redGain,
-                range = 0.05f..2f,
+                range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
                 enabled = true,
                 onChange = {
                     redGain = it
@@ -1648,9 +1834,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 onFinished = { sendTarget() },
             )
             LabeledSlider(
-                label = "Green level ${"%.2f".format(greenGain)} (lower if green or yellow tinted, the usual fix)",
+                label = "Green strength ${"%.2f".format(greenGain)}",
                 value = greenGain,
-                range = 0.05f..2f,
+                range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
                 enabled = true,
                 onChange = {
                     greenGain = it
@@ -1659,9 +1845,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 onFinished = { sendTarget() },
             )
             LabeledSlider(
-                label = "Blue level ${"%.2f".format(blueGain)} (lower if blue or cold tinted)",
+                label = "Blue strength ${"%.2f".format(blueGain)}",
                 value = blueGain,
-                range = 0.05f..2f,
+                range = Calibration.MIN_GAIN..Calibration.MAX_GAIN,
                 enabled = true,
                 onChange = {
                     blueGain = it
@@ -1670,9 +1856,9 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                 onFinished = { sendTarget() },
             )
             LabeledSlider(
-                label = "Gamma ${"%.2f".format(gamma)} (shapes the dim end, 1.00 is neutral)",
+                label = "Gamma ${"%.2f".format(gamma)}",
                 value = gamma,
-                range = 0.5f..2f,
+                range = Calibration.MIN_GAMMA..Calibration.MAX_GAMMA,
                 enabled = true,
                 onChange = {
                     gamma = it
@@ -1682,9 +1868,12 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
             )
         }
 
+        val currentCal = Calibration(redGain, greenGain, blueGain, gamma)
         Text(
             "Current: red ${"%.2f".format(redGain)} green ${"%.2f".format(greenGain)} " +
-                "blue ${"%.2f".format(blueGain)} gamma ${"%.2f".format(gamma)}",
+                "blue ${"%.2f".format(blueGain)} gamma ${"%.2f".format(gamma)}. " +
+                "Top reachable value: red ${currentCal.ceiling(redGain)}, " +
+                "green ${currentCal.ceiling(greenGain)}, blue ${currentCal.ceiling(blueGain)}.",
             style = MaterialTheme.typography.bodySmall,
         )
     }

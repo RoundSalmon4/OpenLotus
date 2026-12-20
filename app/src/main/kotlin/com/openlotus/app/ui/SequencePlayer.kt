@@ -10,6 +10,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /** One step of a sequence: a color and how long to hold it. */
 data class SequenceStep(val color: Int, val dwellMs: Long)
@@ -27,6 +28,8 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
     private companion object {
         const val TAG = "sequence"
         const val LINK_POLL_MS = 250L
+        const val FADE_STEP_MS = 35L
+        const val MAX_FADE_STEPS = 30
     }
 
     /**
@@ -44,21 +47,22 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
 
     private var job: Job? = null
 
-    fun toggle(scope: CoroutineScope, steps: List<SequenceStep>, startIndex: Int = 0) {
+    fun toggle(scope: CoroutineScope, steps: List<SequenceStep>, startIndex: Int = 0, fadeMs: Long = 0) {
         AppLog.d(TAG, "toggle(steps=${steps.size}, playing=$playing)")
-        if (playing) stop() else start(scope, steps, startIndex)
+        if (playing) stop() else start(scope, steps, startIndex, fadeMs)
     }
 
-    fun start(scope: CoroutineScope, steps: List<SequenceStep>, startIndex: Int = 0) {
+    fun start(scope: CoroutineScope, steps: List<SequenceStep>, startIndex: Int = 0, fadeMs: Long = 0) {
         if (steps.isEmpty()) {
             AppLog.e(TAG, "start called with no steps")
             return
         }
-        AppLog.d(TAG, "start with ${steps.size} steps, from $startIndex")
+        AppLog.d(TAG, "start with ${steps.size} steps, from $startIndex, fade ${fadeMs}ms")
         stop()
         playing = true
         job = scope.launch {
             var index = ((startIndex % steps.size) + steps.size) % steps.size
+            var previous = steps[index].color
             while (isActive) {
                 // Freeze on the current step while the link is down instead of
                 // writing into a dead connection and drifting the index.
@@ -70,12 +74,48 @@ class SequencePlayer(private val send: (ByteArray) -> Unit) {
                 currentIndex = index
                 val step = steps[index]
                 AppLog.v(TAG, "tick $index ${hex(step.color)} for ${step.dwellMs}ms")
-                send(ColorCal.frame((step.color shr 16) and 0xFF, (step.color shr 8) and 0xFF, step.color and 0xFF))
-                delay(step.dwellMs)
+                val faded = sendColor(step.color, previous, fadeMs)
+                // The fade counts toward the hold, so turning it on does not make
+                // the whole sequence slower.
+                delay((step.dwellMs - faded).coerceAtLeast(0L))
+                previous = step.color
                 index = (index + 1) % steps.size
             }
         }
         AppLog.d(TAG, "player job started")
+    }
+
+    /**
+     * Send the step color, optionally stepping through intermediate colors so the
+     * change is a fade instead of a jump. The strip itself has no transition, so
+     * the frames come from here, which means a fade only runs while connected.
+     * Returns how long the fade took.
+     */
+    private suspend fun sendColor(target: Int, previous: Int, fadeMs: Long): Long {
+        if (fadeMs <= 0L || previous == target) {
+            send(ColorCal.frame((target shr 16) and 0xFF, (target shr 8) and 0xFF, target and 0xFF))
+            return 0L
+        }
+        val spans = ((fadeMs / FADE_STEP_MS).toInt()).coerceIn(1, MAX_FADE_STEPS)
+        val stepMs = fadeMs / spans
+        for (i in 1..spans) {
+            val f = i.toFloat() / spans
+            send(
+                ColorCal.frame(
+                    blend(previous, target, 16, f),
+                    blend(previous, target, 8, f),
+                    blend(previous, target, 0, f),
+                )
+            )
+            delay(stepMs)
+        }
+        return stepMs * spans
+    }
+
+    private fun blend(from: Int, to: Int, shift: Int, fraction: Float): Int {
+        val a = (from shr shift) and 0xFF
+        val b = (to shr shift) and 0xFF
+        return (a + (b - a) * fraction).roundToInt().coerceIn(0, 255)
     }
 
     fun stop() {

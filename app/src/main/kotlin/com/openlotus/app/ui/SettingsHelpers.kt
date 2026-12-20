@@ -5,7 +5,7 @@ import com.openlotus.app.log.AppLog
 private const val TAG = "sequence-json"
 private const val MASK = 0xFFFFFFL
 private const val MIN_DWELL = 100
-private const val MAX_DWELL = 3000
+private const val MAX_DWELL = 60000
 private const val DEFAULT_DWELL = 800L
 
 /**

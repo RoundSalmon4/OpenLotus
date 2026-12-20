@@ -11,16 +11,19 @@ app is closed source and does not let you cycle a set of colors the way I wanted
 - RGB sliders with a live preview
 - a color wheel that updates the strip as you drag, and a plain color or mode
   stops any running sequence
-- the 29 built in lighting modes
-- color sequence player: add presets, the current RGB color, or off, give each
-  step its own hold time (or set them all at once), tap a step to recolor it on
-  the wheel, and the app alternates them for you
-- editable presets, so the quick swatches are whatever colors you want
-- a calibrate tab that tunes the strip's channel balance and gamma once, then
-  applies it to every color the app sends, so the wheel matches the lights. It
-  walks three guided steps by eye: balance the white, match the dim level, then
-  check nine reference colors
-- remembers your settings, presets and sequence between launches
+- the 29 built in lighting modes, where the solid ones go through calibration
+- color sequence player: add the current RGB color or off, give each step its own
+  hold time (or set them all at once), add a fade between steps, tap a step to
+  recolor it on the wheel, and the app alternates them for you
+- editable quick colors, so the swatches are whatever colors you want, and a tap
+  sets that color on the strip
+- a calibrate tab that measures the strip's channel balance and dim curve once.
+  The app then works backwards from the color you pick, so the swatch, the
+  sequence and warm whites all come out the color you asked for, and it says when
+  a channel cannot reach a value
+- remembers your settings, quick colors and sequence between launches
+- pushes power, brightness and the last color or effect when it reconnects, so
+  the strip comes back the way you left it
 - remembers the last strip and reconnects to it, including after a dropped link
 - clock sync and a timer tab that sets the strip's own on and off times, with a
   weekday repeat, so they fire while the phone is away
