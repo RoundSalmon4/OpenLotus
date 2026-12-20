@@ -70,6 +70,20 @@ class CalibrationTest {
     }
 
     @Test
+    fun packedColorIsOpaqueSoComposeCanDrawIt() {
+        ColorCal.current = Calibration(greenGain = 1.25f)
+        try {
+            val packed = ColorCal.packed(255, 190, 120)
+            assertEquals(0xFF, (packed ushr 24) and 0xFF)
+            assertEquals(255, (packed shr 16) and 0xFF)
+            assertEquals(190, (packed shr 8) and 0xFF)
+            assertEquals(120, packed and 0xFF)
+        } finally {
+            ColorCal.current = Calibration()
+        }
+    }
+
+    @Test
     fun frameUsesTheDriveValue() {
         ColorCal.current = Calibration(greenGain = 1.25f)
         try {

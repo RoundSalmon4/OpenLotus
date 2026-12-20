@@ -666,14 +666,8 @@ private fun ColorScreen(
                 .clip(MaterialTheme.shapes.medium)
                 .background(Color(achieved))
                 .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                hex(achieved),
-                color = if (AndroidColor.red(achieved) + AndroidColor.green(achieved) + AndroidColor.blue(achieved) > 380) Color.Black else Color.White,
-                style = MaterialTheme.typography.headlineSmall,
-            )
-        }
+        )
+        Text("Hex ${hex(achieved)}", style = MaterialTheme.typography.bodySmall)
 
         if (clipped.isNotEmpty()) {
             Text(
@@ -813,6 +807,9 @@ private fun SequenceScreen(
     var seeded by rememberSaveable { mutableStateOf(false) }
     var currentColor by remember { mutableStateOf(AndroidColor.rgb(255, 255, 255)) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
+    var showPicker by rememberSaveable { mutableStateOf(false) }
+    var pickerTarget by rememberSaveable { mutableStateOf(-1) }
+    val quickColors = remember { mutableStateListOf<Int>() }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
@@ -820,6 +817,8 @@ private fun SequenceScreen(
         defaultDwell = loaded.dwellMs
         fadeMs = loaded.fadeMs
         currentColor = AndroidColor.rgb(loaded.red, loaded.green, loaded.blue)
+        quickColors.clear()
+        quickColors.addAll(jsonToPresets(loaded.presetColors))
         selected = -1
         sequence.clear()
         sequence.addAll(jsonToSequence(loaded.sequenceJson).map { SequenceStep(it.first, it.second.toLong()) })
@@ -854,6 +853,23 @@ private fun SequenceScreen(
         }
     }
 
+    fun addStep(argb: Int) {
+        AppLog.d(TAG, "sequence add color ${hex(argb)}")
+        sequence.add(SequenceStep(argb, defaultDwell.toLong()))
+        selected = sequence.lastIndex
+        persistSequence()
+        sendSequencePreview()
+    }
+
+    fun setStepColor(index: Int, argb: Int) {
+        if (index !in sequence.indices) return
+        AppLog.d(TAG, "sequence set color $index ${hex(argb)}")
+        sequence[index] = sequence[index].copy(color = argb)
+        selected = index
+        persistSequence()
+        sendSequencePreview()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -873,25 +889,68 @@ private fun SequenceScreen(
                 "pauses if the link drops.",
             style = MaterialTheme.typography.bodySmall,
         )
+        Text("Add a color", style = MaterialTheme.typography.bodySmall)
+        if (quickColors.isEmpty()) {
+            Text(
+                "No quick colors saved yet. Use Pick a color below, or save swatches on the Color tab.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
+                items(quickColors.size) { i ->
+                    val argb = quickColors[i]
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Color(ColorCal.packed(argb)))
+                            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                            .clickable {
+                                addStep(argb)
+                            },
+                    )
+                }
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                AppLog.d(TAG, "sequence add current ${hex(currentColor)}")
-                sequence.add(SequenceStep(currentColor, defaultDwell.toLong()))
-                selected = sequence.lastIndex
-                persistSequence()
-                sendSequencePreview()
-            }) {
+            OutlinedButton(onClick = { addStep(currentColor) }) {
                 Text("Add current color")
             }
             OutlinedButton(onClick = {
-                AppLog.d(TAG, "sequence add off")
-                sequence.add(SequenceStep(0x000000, defaultDwell.toLong()))
-                selected = sequence.lastIndex
-                persistSequence()
-                sendSequencePreview()
+                pickerTarget = -1
+                showPicker = true
             }) {
+                Text("Pick a color...")
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { addStep(0x000000) }) {
                 Text("Add off")
             }
+            OutlinedButton(
+                onClick = {
+                    pickerTarget = selected
+                    showPicker = true
+                },
+                enabled = selected in sequence.indices,
+            ) {
+                Text("Change selected color")
+            }
+        }
+        if (showPicker) {
+            val editing = pickerTarget in sequence.indices
+            val base = if (editing) sequence[pickerTarget].color else currentColor
+            ColorPickerDialog(
+                initialRed = AndroidColor.red(base),
+                initialGreen = AndroidColor.green(base),
+                initialBlue = AndroidColor.blue(base),
+                onDismiss = { showPicker = false },
+                onConfirm = { r, g, b ->
+                    val argb = AndroidColor.rgb(r, g, b)
+                    if (editing) setStepColor(pickerTarget, argb) else addStep(argb)
+                    showPicker = false
+                },
+            )
         }
         val nowPlaying = if (player.playing) sequence.getOrNull(player.currentIndex)?.color else null
         Text(

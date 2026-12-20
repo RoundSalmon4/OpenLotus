@@ -117,7 +117,9 @@ object ColorCal {
 
     fun packed(red: Int, green: Int, blue: Int): Int {
         val (r, g, b) = achieved(red, green, blue)
-        return (r shl 16) or (g shl 8) or b
+        // Opaque alpha is required: Compose Color(Int) treats the value as ARGB,
+        // so a bare 0xRRGGBB came out fully transparent and every swatch vanished.
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     fun packed(argb: Int): Int =
