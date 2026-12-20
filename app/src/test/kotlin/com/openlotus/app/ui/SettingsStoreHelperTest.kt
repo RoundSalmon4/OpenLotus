@@ -31,7 +31,7 @@ class SettingsStoreHelperTest {
         val back = jsonToSequence("[4294967295:99999, -1:-5]")
         assertEquals(2, back.size)
         assertEquals(0xFFFFFF, back[0].first)
-        assertEquals(3000, back[0].second)
+        assertEquals(60000, back[0].second)
         assertEquals(0xFFFFFF, back[1].first)
         assertEquals(100, back[1].second)
     }

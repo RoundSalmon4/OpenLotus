@@ -25,7 +25,12 @@ data class Settings(
     val green: Int = 80,
     val blue: Int = 0,
     val dwellMs: Int = 800,
+    val fadeMs: Int = 0,
     val powerOn: Boolean = false,
+    /** True once the user has set power from the app, so a fresh install does not send off. */
+    val powerKnown: Boolean = false,
+    /** Last built-in mode code, 0 when a plain color is showing. */
+    val modeCode: Int = 0,
     val sequenceJson: String = "[]",
     val lastDeviceAddress: String = "",
     val lastDeviceName: String = "",
@@ -41,6 +46,8 @@ data class Settings(
     val calGreenGain: Float = 1f,
     val calBlueGain: Float = 1f,
     val calGamma: Float = 1f,
+    /** Which calibration model the gains were tuned with. 1 is the old one. */
+    val calModel: Int = 1,
     val presetColors: String = "",
 )
 
@@ -51,7 +58,9 @@ object Keys {
     val green = intPreferencesKey("green")
     val blue = intPreferencesKey("blue")
     val dwellMs = intPreferencesKey("dwell_ms")
+    val fadeMs = intPreferencesKey("fade_ms")
     val powerOn = booleanPreferencesKey("power_on")
+    val modeCode = intPreferencesKey("mode_code")
     val sequenceJson = stringPreferencesKey("sequence_json")
     val lastDeviceAddress = stringPreferencesKey("last_device_address")
     val lastDeviceName = stringPreferencesKey("last_device_name")
@@ -67,6 +76,7 @@ object Keys {
     val calGreenGain = floatPreferencesKey("cal_green_gain")
     val calBlueGain = floatPreferencesKey("cal_blue_gain")
     val calGamma = floatPreferencesKey("cal_gamma")
+    val calModel = intPreferencesKey("cal_model")
     val presetColors = stringPreferencesKey("preset_colors")
 }
 
@@ -101,14 +111,26 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun setDwell(value: Int) {
-        val v = value.coerceIn(100, 3000)
+        val v = value.coerceIn(100, 60000)
         AppLog.d(TAG, "setDwell $v")
         context.dataStore.edit { it[Keys.dwellMs] = v }
+    }
+
+    suspend fun setFade(value: Int) {
+        val v = value.coerceIn(0, 1000)
+        AppLog.d(TAG, "setFade $v")
+        context.dataStore.edit { it[Keys.fadeMs] = v }
     }
 
     suspend fun setPowerOn(value: Boolean) {
         AppLog.d(TAG, "setPowerOn $value")
         context.dataStore.edit { it[Keys.powerOn] = value }
+    }
+
+    suspend fun setModeCode(code: Int) {
+        val c = code.coerceIn(0, 0xFF)
+        AppLog.d(TAG, "setModeCode 0x%02X".format(c))
+        context.dataStore.edit { it[Keys.modeCode] = c }
     }
 
     suspend fun setSequenceJson(json: String) {
@@ -136,6 +158,7 @@ class SettingsStore(private val context: Context) {
             it[Keys.calGreenGain] = greenGain
             it[Keys.calBlueGain] = blueGain
             it[Keys.calGamma] = gamma
+            it[Keys.calModel] = 2
         }
     }
 
@@ -160,6 +183,11 @@ class SettingsStore(private val context: Context) {
     }
 
     private fun mapToSettings(prefs: Preferences): Settings {
+        val model = prefs[Keys.calModel] ?: 1
+        // Calibration tuned before model 2 was applied in the opposite
+        // direction. Keeping those numbers would tint everything, so they are
+        // read back as neutral and the wizard starts clean.
+        val tuned = model >= 2
         val settings = Settings(
             brightness = prefs[Keys.brightness] ?: 60,
             speed = prefs[Keys.speed] ?: 50,
@@ -167,7 +195,10 @@ class SettingsStore(private val context: Context) {
             green = prefs[Keys.green] ?: 80,
             blue = prefs[Keys.blue] ?: 0,
             dwellMs = prefs[Keys.dwellMs] ?: 800,
+            fadeMs = prefs[Keys.fadeMs] ?: 0,
             powerOn = prefs[Keys.powerOn] ?: false,
+            powerKnown = prefs.contains(Keys.powerOn),
+            modeCode = prefs[Keys.modeCode] ?: 0,
             sequenceJson = prefs[Keys.sequenceJson] ?: "[]",
             lastDeviceAddress = prefs[Keys.lastDeviceAddress] ?: "",
             lastDeviceName = prefs[Keys.lastDeviceName] ?: "",
@@ -179,22 +210,23 @@ class SettingsStore(private val context: Context) {
             timerOffHour = prefs[Keys.timerOffHour] ?: 23,
             timerOffMinute = prefs[Keys.timerOffMinute] ?: 0,
             timerOffWeeks = prefs[Keys.timerOffWeeks] ?: 0x7F,
-            calRedGain = prefs[Keys.calRedGain] ?: 1f,
-            calGreenGain = prefs[Keys.calGreenGain] ?: 1f,
-            calBlueGain = prefs[Keys.calBlueGain] ?: 1f,
-            calGamma = prefs[Keys.calGamma] ?: 1f,
+            calRedGain = if (tuned) prefs[Keys.calRedGain] ?: 1f else 1f,
+            calGreenGain = if (tuned) prefs[Keys.calGreenGain] ?: 1f else 1f,
+            calBlueGain = if (tuned) prefs[Keys.calBlueGain] ?: 1f else 1f,
+            calGamma = if (tuned) prefs[Keys.calGamma] ?: 1f else 1f,
+            calModel = model,
             presetColors = prefs[Keys.presetColors] ?: "",
         )
         AppLog.v(
             TAG,
             "loaded brightness=${settings.brightness} speed=${settings.speed} " +
                 "rgb=${settings.red},${settings.green},${settings.blue} " +
-                "dwell=${settings.dwellMs} power=${settings.powerOn} " +
+                "dwell=${settings.dwellMs} power=${settings.powerOn} mode=0x%02X ".format(settings.modeCode) +
                 "sequence=${settings.sequenceJson.length}b last=${settings.lastDeviceAddress} " +
                 "timerOn=${settings.timerOnEnabled}@${settings.timerOnHour}:${settings.timerOnMinute}w${settings.timerOnWeeks} " +
                 "timerOff=${settings.timerOffEnabled}@${settings.timerOffHour}:${settings.timerOffMinute}w${settings.timerOffWeeks} " +
                 "cal=${settings.calRedGain},${settings.calGreenGain},${settings.calBlueGain},${settings.calGamma} " +
-                "presets=${settings.presetColors.length}",
+                "calModel=$model presets=${settings.presetColors.length}",
         )
         return settings
     }

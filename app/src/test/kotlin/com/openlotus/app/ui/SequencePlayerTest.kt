@@ -82,6 +82,27 @@ class SequencePlayerTest {
     }
 
     @Test
+    fun fadeSendsInBetweenColors() = runBlocking {
+        val sent = Collections.synchronizedList(mutableListOf<ByteArray>())
+        val player = SequencePlayer { sent.add(it) }
+        val scope = CoroutineScope(Dispatchers.Default)
+        try {
+            player.start(scope, listOf(red, green), fadeMs = 200)
+            withTimeout(2_000) {
+                while (sent.toList().none { frame ->
+                        val (r, g, _) = rgb(frame)
+                        r in 1..254 && g in 1..254
+                    }
+                ) {
+                    delay(5)
+                }
+            }
+        } finally {
+            player.stop()
+        }
+    }
+
+    @Test
     fun toggleStopsWhenPlaying() = runBlocking {
         val sent = Collections.synchronizedList(mutableListOf<ByteArray>())
         val player = SequencePlayer { sent.add(it) }
