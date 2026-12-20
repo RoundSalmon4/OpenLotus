@@ -40,11 +40,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -138,6 +138,7 @@ fun OpenLotusApp() {
         }
     }
     var tab by rememberSaveable { mutableStateOf(0) }
+    var moreRoute by rememberSaveable { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
         context.startService(Intent(context, BleService::class.java))
@@ -293,33 +294,6 @@ fun OpenLotusApp() {
                 },
             )
         }
-        ScrollableTabRow(selectedTabIndex = tab) {
-            Tab(
-                selected = tab == 0,
-                onClick = { AppLog.d(TAG, "tab devices"); tab = 0 },
-                text = { Text("Devices", maxLines = 1) },
-            )
-            Tab(
-                selected = tab == 1,
-                onClick = { AppLog.d(TAG, "tab control"); tab = 1 },
-                text = { Text("Control", maxLines = 1) },
-            )
-            Tab(
-                selected = tab == 2,
-                onClick = { AppLog.d(TAG, "tab timer"); tab = 2 },
-                text = { Text("Timer", maxLines = 1) },
-            )
-            Tab(
-                selected = tab == 3,
-                onClick = { AppLog.d(TAG, "tab log"); tab = 3 },
-                text = { Text("Log", maxLines = 1) },
-            )
-            Tab(
-                selected = tab == 4,
-                onClick = { AppLog.d(TAG, "tab calibrate"); tab = 4 },
-                text = { Text("Calibrate", maxLines = 1) },
-            )
-        }
         if (ble == null) {
             Text(
                 "Initializing BLE service...",
@@ -330,12 +304,19 @@ fun OpenLotusApp() {
         } else {
             val ble = ble!!
             ConnectionBar(ble)
-            when (tab) {
-                0 -> DeviceScreen(ble)
-                1 -> ControlScreen(ble, player, scope, store)
-                2 -> TimerScreen(ble, scope, store)
-                3 -> LogScreen()
-                else -> CalibrateScreen(ble, scope, store)
+            Box(modifier = Modifier.weight(1f)) {
+                when (tab) {
+                    0 -> LightsScreen(ble, player, scope, store)
+                    1 -> ColorScreen(ble, player, scope, store)
+                    2 -> SequenceScreen(ble, player, scope, store)
+                    3 -> TimerScreen(ble, scope, store)
+                    else -> MoreScreen(ble, scope, store, moreRoute) { moreRoute = it }
+                }
+            }
+            AppNavigationBar(tab) { index ->
+                AppLog.d(TAG, "nav $index")
+                tab = index
+                moreRoute = 0
             }
         }
     }
@@ -459,120 +440,50 @@ private fun sliderToHold(fraction: Float): Int =
     (100.0 * 600.0.pow(fraction.toDouble())).roundToInt().coerceIn(100, 60000)
 
 @Composable
-private fun ControlScreen(
+private fun LightsScreen(
     ble: BleManager,
     player: SequencePlayer,
     scope: CoroutineScope,
     store: SettingsStore,
 ) {
-    AppLog.t(TAG, "ControlScreen()")
+    AppLog.t(TAG, "LightsScreen()")
     val connected = ble.connectedDevice != null
     var brightness by rememberSaveable { mutableStateOf(60) }
     var speed by rememberSaveable { mutableStateOf(50) }
-    var red by rememberSaveable { mutableStateOf(255) }
-    var green by rememberSaveable { mutableStateOf(80) }
-    var blue by rememberSaveable { mutableStateOf(0) }
-    var defaultDwell by rememberSaveable { mutableStateOf(800) }
-    var fadeMs by rememberSaveable { mutableStateOf(0) }
-    var selected by rememberSaveable { mutableStateOf(-1) }
-    val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
     var powerOn by rememberSaveable { mutableStateOf(false) }
     var modeCode by rememberSaveable { mutableStateOf(0) }
     var seeded by rememberSaveable { mutableStateOf(false) }
-    var showWheel by rememberSaveable { mutableStateOf(false) }
-    var wheelForStep by rememberSaveable { mutableStateOf(-1) }
-    var showPresetEditor by rememberSaveable { mutableStateOf(false) }
-    var showRgb by rememberSaveable { mutableStateOf(true) }
-    var showClock by rememberSaveable { mutableStateOf(false) }
-    val presetColors = remember { mutableStateListOf<Int>() }
-    var lastWheelSend by remember { mutableStateOf(0L) }
-    var previewJob by remember { mutableStateOf<Job?>(null) }
-    var lastSentNote by remember { mutableStateOf("") }
-
-    fun stampSent(note: String) {
-        val now = Calendar.getInstance()
-        lastSentNote = "%s at %02d:%02d:%02d".format(
-            note,
-            now.get(Calendar.HOUR_OF_DAY),
-            now.get(Calendar.MINUTE),
-            now.get(Calendar.SECOND),
-        )
-    }
 
     LaunchedEffect(Unit) {
         if (seeded) return@LaunchedEffect
         val loaded = store.settingsFlow.first()
-        AppLog.d(TAG, "seeding controls from saved settings")
         brightness = loaded.brightness
         speed = loaded.speed
-        red = loaded.red
-        green = loaded.green
-        blue = loaded.blue
-        defaultDwell = loaded.dwellMs
-        fadeMs = loaded.fadeMs
         // Until the switch has been touched the app has no power state of its
         // own, and the connect sync turns the strip on, so show it as on.
         powerOn = loaded.powerOn || !loaded.powerKnown
         modeCode = loaded.modeCode
-        selected = -1
-        sequence.clear()
-        sequence.addAll(jsonToSequence(loaded.sequenceJson).map { SequenceStep(it.first, it.second.toLong()) })
-        presetColors.clear()
-        presetColors.addAll(jsonToPresets(loaded.presetColors))
         seeded = true
     }
 
-    // The sequence player freezes on its own while the link is down (see
-    // SequencePlayer.isConnected), so no per-tab pause/resume is needed here.
-
-    val persistSequence: () -> Unit = {
-        scope.launch {
-            store.setSequenceJson(sequenceToJson(sequence.map { it.color to it.dwellMs.toInt() }))
-        }
-    }
-
-    // Send the touched step shortly after the last edit. Debounced rather than
-    // throttled so the final value always reaches the strip, not a mid-drag one.
-    fun sendSequencePreview() {
-        if (!connected) return
-        previewJob?.cancel()
-        previewJob = scope.launch {
-            delay(80)
-            val step = if (selected in sequence.indices) sequence[selected] else sequence.firstOrNull()
-            step?.color?.let { argb ->
-                AppLog.d(TAG, "sequence preview ${hex(argb)}")
-                sendCal(ble, argb.shr(16) and 0xFF, argb.shr(8) and 0xFF, argb and 0xFF)
-            }
-        }
-    }
-
-    // One path for every color the user picks, so the built in effect state is
-    // cleared and the saved color always matches what is on the strip.
-    fun pickColor(r: Int, g: Int, b: Int) {
-        red = r
-        green = g
-        blue = b
-        modeCode = 0
-        player.stop()
-        sendCal(ble, r, g, b)
-        stampSent(hex(AndroidColor.rgb(r, g, b)))
-        scope.launch {
-            store.setColor(r, g, b)
-            store.setModeCode(0)
-        }
-    }
-
     fun applyMode(mode: Mode) {
+        player.stop()
         val solid = solidModeColors[mode]
         if (solid != null) {
-            AppLog.d(TAG, "mode ${mode.name} as color")
-            pickColor(AndroidColor.red(solid), AndroidColor.green(solid), AndroidColor.blue(solid))
+            val r = AndroidColor.red(solid)
+            val g = AndroidColor.green(solid)
+            val b = AndroidColor.blue(solid)
+            AppLog.d(TAG, "effect ${mode.name} as color")
+            ble.send(ColorCal.frame(r, g, b))
+            modeCode = 0
+            scope.launch {
+                store.setColor(r, g, b)
+                store.setModeCode(0)
+            }
         } else {
-            AppLog.d(TAG, "mode ${mode.name} (0x%02X)".format(mode.code))
-            player.stop()
+            AppLog.d(TAG, "effect ${mode.name} (0x%02X)".format(mode.code))
             modeCode = mode.code
             ble.send(Commands.mode(mode))
-            stampSent("mode ${modeLabel(mode)}")
             scope.launch { store.setModeCode(mode.code) }
         }
     }
@@ -586,7 +497,7 @@ private fun ControlScreen(
     ) {
         if (!connected) {
             Text(
-                "No strip connected. Open the Devices tab, tap your strip, then come back here.",
+                "No strip connected. Open More, then Devices, and tap your strip.",
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
@@ -594,7 +505,7 @@ private fun ControlScreen(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 if (powerOn) "Power is on" else "Power is off",
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
             )
             Switch(
@@ -640,183 +551,10 @@ private fun ControlScreen(
         )
 
         HorizontalDivider()
-        Text("Color", style = MaterialTheme.typography.titleSmall)
-        // Show the color the strip will actually produce, not the numbers the
-        // sliders hold, so a color calibration cannot reach is visible.
-        val achievedColor = ColorCal.packed(red, green, blue)
-        val clipped = ColorCal.clippedChannels(red, green, blue)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(Color(achievedColor))
-                .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small)
-                .clickable {
-                    AppLog.d(TAG, "open color picker")
-                    showWheel = true
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                hex(achievedColor),
-                color = if (AndroidColor.red(achievedColor) + AndroidColor.green(achievedColor) + AndroidColor.blue(achievedColor) > 380) Color.Black else Color.White,
-                style = MaterialTheme.typography.titleSmall,
-            )
-        }
-        if (clipped.isEmpty()) {
-            Text(
-                "This is what the strip will show. Use the sliders below or open the color picker.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        } else {
-            Text(
-                "Picked ${hex(AndroidColor.rgb(red, green, blue))}, but the strip cannot reach it: " +
-                    "the ${clipped.joinToString(" and ")} channel tops out lower at this brightness. " +
-                    "It will show the color above instead. Fix it in Calibrate or pick a less saturated color.",
-                style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.error),
-            )
-        }
-        OutlinedButton(
-            onClick = {
-                AppLog.d(TAG, "open color picker")
-                showWheel = true
-            },
-            enabled = connected,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text("Pick a color")
-        }
-        if (lastSentNote.isNotEmpty()) {
-            Text("Sent $lastSentNote", style = MaterialTheme.typography.bodySmall)
-        }
-        if (showWheel) {
-            val editingStep = wheelForStep in sequence.indices
-            ColorPickerDialog(
-                initialRed = if (editingStep) AndroidColor.red(sequence[wheelForStep].color) else red,
-                initialGreen = if (editingStep) AndroidColor.green(sequence[wheelForStep].color) else green,
-                initialBlue = if (editingStep) AndroidColor.blue(sequence[wheelForStep].color) else blue,
-                onDismiss = { showWheel = false; wheelForStep = -1 },
-                onConfirm = { r, g, b ->
-                    if (editingStep) {
-                        val argb = AndroidColor.rgb(r, g, b)
-                        AppLog.d(TAG, "sequence recolor $wheelForStep ${hex(argb)}")
-                        sequence[wheelForStep] = sequence[wheelForStep].copy(color = argb)
-                        persistSequence()
-                        if (player.playing) {
-                            AppLog.d(TAG, "restart sequence from step ${player.currentIndex}")
-                            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
-                        }
-                    } else {
-                        AppLog.d(TAG, "picker color $r,$g,$b")
-                        pickColor(r, g, b)
-                    }
-                    showWheel = false
-                    wheelForStep = -1
-                },
-                onLive = { r, g, b ->
-                    AppLog.t(TAG, "picker live $r,$g,$b")
-                    if (editingStep) {
-                        sequence[wheelForStep] = sequence[wheelForStep].copy(color = AndroidColor.rgb(r, g, b))
-                        persistSequence()
-                    } else {
-                        red = r
-                        green = g
-                        blue = b
-                        modeCode = 0
-                    }
-                    if (connected) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastWheelSend > 80L) {
-                            lastWheelSend = now
-                            player.stop()
-                            sendCal(ble, r, g, b)
-                            stampSent(hex(AndroidColor.rgb(r, g, b)))
-                        }
-                    }
-                },
-            )
-        }
-        if (showPresetEditor) {
-            PresetEditorDialog(
-                presets = presetColors,
-                onDismiss = { showPresetEditor = false },
-                onChange = {
-                    scope.launch { store.setPresetColors(presetsToJson(presetColors)) }
-                },
-                currentRgb = { AndroidColor.rgb(red, green, blue) },
-            )
-        }
-
-        // Presets used to add a color to the sequence when tapped, which read as
-        // broken. A tap now sets the color, and the sequence has its own button.
-        Text("Quick colors", style = MaterialTheme.typography.bodySmall)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
-            items(presetColors.size) { i ->
-                val argb = presetColors[i]
-                val shown = ColorCal.packed(argb)
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color(shown))
-                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                        .clickable {
-                            AppLog.d(TAG, "preset apply ${hex(argb)}")
-                            pickColor(
-                                AndroidColor.red(argb),
-                                AndroidColor.green(argb),
-                                AndroidColor.blue(argb),
-                            )
-                        },
-                )
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                AppLog.d(TAG, "open preset editor")
-                showPresetEditor = true
-            }) {
-                Text("Edit quick colors")
-            }
-            OutlinedButton(onClick = {
-                val argb = AndroidColor.rgb(red, green, blue)
-                AppLog.d(TAG, "add preset ${hex(argb)}")
-                presetColors.add(argb)
-                scope.launch { store.setPresetColors(presetsToJson(presetColors)) }
-            }) {
-                Text("Save current")
-            }
-        }
-
-        OutlinedButton(onClick = { showRgb = !showRgb }) {
-            Text(if (showRgb) "Hide RGB sliders" else "Fine tune red, green, blue")
-        }
-        if (showRgb) {
-            Text(
-                "These are the values you picked, before calibration. The swatch above shows what " +
-                    "reaches the strip.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            LabeledSlider("Red $red", red.toFloat(), 0f..255f, connected, { red = it.toInt() }, {
-                AppLog.d(TAG, "color $red,$green,$blue")
-                pickColor(red, green, blue)
-            })
-            LabeledSlider("Green $green", green.toFloat(), 0f..255f, connected, { green = it.toInt() }, {
-                AppLog.d(TAG, "color $red,$green,$blue")
-                pickColor(red, green, blue)
-            })
-            LabeledSlider("Blue $blue", blue.toFloat(), 0f..255f, connected, { blue = it.toInt() }, {
-                AppLog.d(TAG, "color $red,$green,$blue")
-                pickColor(red, green, blue)
-            })
-        }
-
-        HorizontalDivider()
-        Text("Strip effects", style = MaterialTheme.typography.titleSmall)
+        Text("Effects", style = MaterialTheme.typography.titleSmall)
         Text(
-            "Solid colors are sent as colors, so calibration applies and the strip shows them as " +
-                "they look above. The animated effects run inside the strip and use its own colors.",
+            "Solid colors go through calibration. The animated effects run inside the strip " +
+                "and use its own colors.",
             style = MaterialTheme.typography.bodySmall,
         )
         Mode.entries.chunked(3).forEach { row ->
@@ -842,19 +580,303 @@ private fun ControlScreen(
                 Text("Running ${modeLabel(it)} on the strip.", style = MaterialTheme.typography.bodySmall)
             }
         }
+    }
+}
+
+@Composable
+private fun ColorScreen(
+    ble: BleManager,
+    player: SequencePlayer,
+    scope: CoroutineScope,
+    store: SettingsStore,
+) {
+    AppLog.t(TAG, "ColorScreen()")
+    val connected = ble.connectedDevice != null
+    var red by rememberSaveable { mutableStateOf(255) }
+    var green by rememberSaveable { mutableStateOf(80) }
+    var blue by rememberSaveable { mutableStateOf(0) }
+    var showPicker by rememberSaveable { mutableStateOf(false) }
+    var showPresetEditor by rememberSaveable { mutableStateOf(false) }
+    var seeded by rememberSaveable { mutableStateOf(false) }
+    var lastSentNote by remember { mutableStateOf("") }
+    var lastLiveSend by remember { mutableStateOf(0L) }
+    val presetColors = remember { mutableStateListOf<Int>() }
+
+    LaunchedEffect(Unit) {
+        if (seeded) return@LaunchedEffect
+        val loaded = store.settingsFlow.first()
+        red = loaded.red
+        green = loaded.green
+        blue = loaded.blue
+        presetColors.clear()
+        presetColors.addAll(jsonToPresets(loaded.presetColors))
+        seeded = true
+    }
+
+    fun stampSent(note: String) {
+        val now = Calendar.getInstance()
+        lastSentNote = "%s at %02d:%02d:%02d".format(
+            note,
+            now.get(Calendar.HOUR_OF_DAY),
+            now.get(Calendar.MINUTE),
+            now.get(Calendar.SECOND),
+        )
+    }
+
+    fun pickColor(r: Int, g: Int, b: Int) {
+        red = r
+        green = g
+        blue = b
+        player.stop()
+        sendCal(ble, r, g, b)
+        stampSent(hex(AndroidColor.rgb(r, g, b)))
+        scope.launch {
+            store.setColor(r, g, b)
+            store.setModeCode(0)
+        }
+    }
+
+    val achieved = ColorCal.packed(red, green, blue)
+    val clipped = ColorCal.clippedChannels(red, green, blue)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!connected) {
+            Text(
+                "No strip connected. Open More, then Devices, and tap your strip.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+
+        Text("Color", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "This is what the strip will show. The sliders change it as you drag.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(120.dp)
+                .clip(MaterialTheme.shapes.medium)
+                .background(Color(achieved))
+                .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.medium),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                hex(achieved),
+                color = if (AndroidColor.red(achieved) + AndroidColor.green(achieved) + AndroidColor.blue(achieved) > 380) Color.Black else Color.White,
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        }
+
+        if (clipped.isNotEmpty()) {
+            Text(
+                "Picked ${hex(AndroidColor.rgb(red, green, blue))}, but the strip cannot reach it: " +
+                    "the ${clipped.joinToString(" and ")} channel tops out lower at this brightness. " +
+                    "It will show the color above instead.",
+                style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.error),
+            )
+        }
+
+        OutlinedButton(
+            onClick = {
+                AppLog.d(TAG, "open color picker")
+                showPicker = true
+            },
+            enabled = connected,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Pick a color")
+        }
+        if (lastSentNote.isNotEmpty()) {
+            Text("Sent $lastSentNote", style = MaterialTheme.typography.bodySmall)
+        }
+
+        if (showPicker) {
+            ColorPickerDialog(
+                initialRed = red,
+                initialGreen = green,
+                initialBlue = blue,
+                onDismiss = { showPicker = false },
+                onConfirm = { r, g, b ->
+                    AppLog.d(TAG, "picker color $r,$g,$b")
+                    pickColor(r, g, b)
+                    showPicker = false
+                },
+                onLive = { r, g, b ->
+                    AppLog.t(TAG, "picker live $r,$g,$b")
+                    red = r
+                    green = g
+                    blue = b
+                    if (connected) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastLiveSend > 80L) {
+                            lastLiveSend = now
+                            player.stop()
+                            sendCal(ble, r, g, b)
+                            stampSent(hex(AndroidColor.rgb(r, g, b)))
+                        }
+                    }
+                },
+            )
+        }
 
         HorizontalDivider()
+        Text("Red, green, blue", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "These are the values you picked, before calibration. The swatch above shows what " +
+                "reaches the strip.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        LabeledSlider("Red $red", red.toFloat(), 0f..255f, connected, { red = it.toInt() }, {
+            AppLog.d(TAG, "color $red,$green,$blue")
+            pickColor(red, green, blue)
+        })
+        LabeledSlider("Green $green", green.toFloat(), 0f..255f, connected, { green = it.toInt() }, {
+            AppLog.d(TAG, "color $red,$green,$blue")
+            pickColor(red, green, blue)
+        })
+        LabeledSlider("Blue $blue", blue.toFloat(), 0f..255f, connected, { blue = it.toInt() }, {
+            AppLog.d(TAG, "color $red,$green,$blue")
+            pickColor(red, green, blue)
+        })
+
+        HorizontalDivider()
+        Text("Quick colors", style = MaterialTheme.typography.titleSmall)
+        Text("Tap a swatch to put that color on the strip.", style = MaterialTheme.typography.bodySmall)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
+            items(presetColors.size) { i ->
+                val argb = presetColors[i]
+                val shown = ColorCal.packed(argb)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color(shown))
+                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                        .clickable {
+                            AppLog.d(TAG, "preset apply ${hex(argb)}")
+                            pickColor(
+                                AndroidColor.red(argb),
+                                AndroidColor.green(argb),
+                                AndroidColor.blue(argb),
+                            )
+                        },
+                )
+            }
+        }
+        if (showPresetEditor) {
+            PresetEditorDialog(
+                presets = presetColors,
+                onDismiss = { showPresetEditor = false },
+                onChange = {
+                    scope.launch { store.setPresetColors(presetsToJson(presetColors)) }
+                },
+                currentRgb = { AndroidColor.rgb(red, green, blue) },
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { showPresetEditor = true }) {
+                Text("Edit quick colors")
+            }
+            OutlinedButton(onClick = {
+                val argb = AndroidColor.rgb(red, green, blue)
+                AppLog.d(TAG, "add preset ${hex(argb)}")
+                presetColors.add(argb)
+                scope.launch { store.setPresetColors(presetsToJson(presetColors)) }
+            }) {
+                Text("Save current")
+            }
+        }
+    }
+}
+
+@Composable
+private fun SequenceScreen(
+    ble: BleManager,
+    player: SequencePlayer,
+    scope: CoroutineScope,
+    store: SettingsStore,
+) {
+    AppLog.t(TAG, "SequenceScreen()")
+    val connected = ble.connectedDevice != null
+    var defaultDwell by rememberSaveable { mutableStateOf(800) }
+    var fadeMs by rememberSaveable { mutableStateOf(0) }
+    var selected by rememberSaveable { mutableStateOf(-1) }
+    val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
+    var seeded by rememberSaveable { mutableStateOf(false) }
+    var currentColor by remember { mutableStateOf(AndroidColor.rgb(255, 255, 255)) }
+    var previewJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(Unit) {
+        if (seeded) return@LaunchedEffect
+        val loaded = store.settingsFlow.first()
+        defaultDwell = loaded.dwellMs
+        fadeMs = loaded.fadeMs
+        currentColor = AndroidColor.rgb(loaded.red, loaded.green, loaded.blue)
+        selected = -1
+        sequence.clear()
+        sequence.addAll(jsonToSequence(loaded.sequenceJson).map { SequenceStep(it.first, it.second.toLong()) })
+        seeded = true
+    }
+
+    // Keep the color used by Add current color in step with the Color tab.
+    LaunchedEffect(Unit) {
+        store.settingsFlow.collect { s ->
+            currentColor = AndroidColor.rgb(s.red, s.green, s.blue)
+        }
+    }
+
+    val persistSequence: () -> Unit = {
+        scope.launch {
+            store.setSequenceJson(sequenceToJson(sequence.map { it.color to it.dwellMs.toInt() }))
+        }
+    }
+
+    // Send the touched step shortly after the last edit. Debounced rather than
+    // throttled so the final value always reaches the strip, not a mid-drag one.
+    fun sendSequencePreview() {
+        if (!connected) return
+        previewJob?.cancel()
+        previewJob = scope.launch {
+            delay(80)
+            val step = if (selected in sequence.indices) sequence[selected] else sequence.firstOrNull()
+            step?.color?.let { argb ->
+                AppLog.d(TAG, "sequence preview ${hex(argb)}")
+                sendCal(ble, argb.shr(16) and 0xFF, argb.shr(8) and 0xFF, argb and 0xFF)
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (!connected) {
+            Text(
+                "No strip connected. Open More, then Devices, and tap your strip.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
         Text("Color sequence", style = MaterialTheme.typography.titleSmall)
         Text(
-            "Build a list of colors, then play it from the phone. Hold and fade come from the app, " +
-                "so the sequence stops if the link drops.",
+            "Play colors from the phone. Hold and fade come from the app, so the sequence " +
+                "pauses if the link drops.",
             style = MaterialTheme.typography.bodySmall,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = {
-                val argb = AndroidColor.rgb(red, green, blue)
-                AppLog.d(TAG, "sequence add current ${hex(argb)}")
-                sequence.add(SequenceStep(argb, defaultDwell.toLong()))
+                AppLog.d(TAG, "sequence add current ${hex(currentColor)}")
+                sequence.add(SequenceStep(currentColor, defaultDwell.toLong()))
                 selected = sequence.lastIndex
                 persistSequence()
                 sendSequencePreview()
@@ -881,7 +903,7 @@ private fun ControlScreen(
             style = MaterialTheme.typography.bodySmall,
         )
         if (sequence.isEmpty()) {
-            Text("No colors yet", style = MaterialTheme.typography.bodySmall)
+            Text("No colors yet. Add the current color from the Color tab.", style = MaterialTheme.typography.bodySmall)
         } else {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
                 items(sequence.size) { index ->
@@ -890,7 +912,7 @@ private fun ControlScreen(
                     val isSelected = selected == index
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
                             .background(Color(ColorCal.packed(step.color)))
                             .border(
@@ -927,25 +949,16 @@ private fun ControlScreen(
             OutlinedButton(
                 onClick = {
                     if (selected in sequence.indices) {
-                        val argb = AndroidColor.rgb(red, green, blue)
-                        AppLog.d(TAG, "sequence recolor $selected ${hex(argb)}")
-                        sequence[selected] = sequence[selected].copy(color = argb)
+                        AppLog.d(TAG, "sequence recolor $selected ${hex(currentColor)}")
+                        sequence[selected] = sequence[selected].copy(color = currentColor)
                         persistSequence()
                         sendSequencePreview()
                     }
                 },
                 enabled = selected in sequence.indices,
             ) {
-                Text("Recolor selected with current RGB")
+                Text("Use current color")
             }
-            OutlinedButton(
-                onClick = { if (selected in sequence.indices) { wheelForStep = selected; showWheel = true } },
-                enabled = selected in sequence.indices,
-            ) {
-                Text("Pick color for selected")
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
                     if (selected in sequence.indices) {
@@ -958,7 +971,7 @@ private fun ControlScreen(
                 },
                 enabled = selected in sequence.indices,
             ) {
-                Text("Remove selected")
+                Text("Remove")
             }
             OutlinedButton(onClick = {
                 AppLog.d(TAG, "sequence clear")
@@ -1007,11 +1020,6 @@ private fun ControlScreen(
                 }
             },
         )
-        Text(
-            "Fade softens every change by sending the in-between colors from the phone. " +
-                "Leave it at 0 for a hard cut.",
-            style = MaterialTheme.typography.bodySmall,
-        )
         LabeledSlider(
             label = "Fade ${if (fadeMs <= 0) "off" else holdText(fadeMs)}",
             value = fadeMs.toFloat(),
@@ -1035,46 +1043,123 @@ private fun ControlScreen(
         ) {
             Text(if (player.playing) "Stop sequence" else "Start sequence")
         }
+    }
+}
 
-        HorizontalDivider()
-        OutlinedButton(
-            onClick = {
-                AppLog.d(TAG, "clock toggle $showClock")
-                showClock = !showClock
-            },
-            enabled = connected,
+@Composable
+private fun MoreScreen(
+    ble: BleManager,
+    scope: CoroutineScope,
+    store: SettingsStore,
+    route: Int,
+    onRoute: (Int) -> Unit,
+) {
+    if (route == 0) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(if (showClock) "Hide clock" else "Set the strip clock")
+            Text("More", style = MaterialTheme.typography.titleSmall)
+            MoreRow("Devices", "Scan, connect, disconnect") { onRoute(1) }
+            MoreRow("Strip clock", "Timers need the strip's own clock") { onRoute(2) }
+            MoreRow("Color correction", "Make the strip match what you pick") { onRoute(3) }
+            MoreRow("Log", "Every frame the app sent") { onRoute(4) }
+            HorizontalDivider()
+            Text("Status: ${ble.status}", style = MaterialTheme.typography.bodySmall)
         }
-        if (showClock) {
-            val now = Calendar.getInstance()
-            Text(
-                "Strip time is %02d:%02d. Timers only fire after this matches your phone.".format(
-                    now.get(Calendar.HOUR_OF_DAY),
-                    now.get(Calendar.MINUTE),
-                ),
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Button(
-                onClick = {
-                    val current = Calendar.getInstance()
-                    val weekday = current.get(Calendar.DAY_OF_WEEK) - 1
-                    AppLog.d(TAG, "sync clock pressed, weekday $weekday")
-                    ble.send(
-                        Commands.systemTime(
-                            current.get(Calendar.HOUR_OF_DAY),
-                            current.get(Calendar.MINUTE),
-                            current.get(Calendar.SECOND),
-                            weekday,
-                        )
-                    )
-                },
-            ) {
-                Text("Send phone time to the strip")
+        return
+    }
+    val title = when (route) {
+        1 -> "Devices"
+        2 -> "Strip clock"
+        3 -> "Color correction"
+        else -> "Log"
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(onClick = { onRoute(0) }) { Text("Back") }
+            Text(title, style = MaterialTheme.typography.titleSmall)
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            when (route) {
+                1 -> DeviceScreen(ble)
+                2 -> ClockScreen(ble)
+                3 -> CalibrateScreen(ble, scope, store)
+                else -> LogScreen()
             }
         }
     }
 }
+
+@Composable
+private fun MoreRow(title: String, subtitle: String, onClick: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun ClockScreen(ble: BleManager) {
+    val connected = ble.connectedDevice != null
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            "The strip runs its own clock. Timers only fire after it matches your phone. " +
+                "Sending timers sets the clock too, so this is only needed on its own.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Button(
+            onClick = {
+                val current = Calendar.getInstance()
+                val weekday = current.get(Calendar.DAY_OF_WEEK) - 1
+                AppLog.d(TAG, "sync clock pressed, weekday $weekday")
+                ble.send(
+                    Commands.systemTime(
+                        current.get(Calendar.HOUR_OF_DAY),
+                        current.get(Calendar.MINUTE),
+                        current.get(Calendar.SECOND),
+                        weekday,
+                    )
+                )
+            },
+            enabled = connected,
+        ) {
+            Text("Send the phone's time to the strip")
+        }
+    }
+}
+
+@Composable
+private fun AppNavigationBar(selected: Int, onSelect: (Int) -> Unit) {
+    val labels = listOf("Lights", "Color", "Sequence", "Timers", "More")
+    // The shell already pads for the system bars, so the bar itself must not.
+    NavigationBar(windowInsets = WindowInsets(0, 0, 0, 0)) {
+        labels.forEachIndexed { index, label ->
+            NavigationBarItem(
+                selected = selected == index,
+                onClick = { onSelect(index) },
+                icon = { Text(label.take(1), style = MaterialTheme.typography.titleSmall) },
+                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+            )
+        }
+    }
+}
+
 
 @Composable
 private fun LogScreen() {
@@ -1676,12 +1761,12 @@ private fun CalibrateScreen(ble: BleManager, scope: CoroutineScope, store: Setti
                         sendTarget()
                     }) { Text("Reset this step") }
                     OutlinedButton(onClick = { AppLog.d(TAG, "cal back to step 1"); stage = 0 }) {
-                        Text("← Back")
+                        Text("â† Back")
                     }
                     Button(
                         onClick = { AppLog.d(TAG, "cal to step 3"); patchIndex = 0; stage = 2 },
                         enabled = connected,
-                    ) { Text("Gray matches →") }
+                    ) { Text("Gray matches â†’") }
                 }
             }
 
@@ -1963,7 +2048,7 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
             style = MaterialTheme.typography.bodySmall,
         )
         Text(
-            "Sync clock in the Control tab only sets the strip's time. The timer needs that time to fire.",
+            "The strip clock is under More, Strip clock. The timer needs that time to fire.",
             style = MaterialTheme.typography.bodySmall,
         )
         TimerEditor(
