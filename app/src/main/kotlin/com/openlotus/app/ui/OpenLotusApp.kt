@@ -837,6 +837,8 @@ private fun SequenceScreen(
     val connected = ble.connectedDevice != null
     var defaultDwell by rememberSaveable { mutableStateOf(800) }
     var fadeMs by rememberSaveable { mutableStateOf(0) }
+    var transition by rememberSaveable { mutableStateOf(0) }
+    val transitionType = Transition.entries.getOrElse(transition) { Transition.CROSSFADE }
     var selected by rememberSaveable { mutableStateOf(-1) }
     val sequence = rememberSaveable(saver = sequenceSaver) { mutableStateListOf<SequenceStep>() }
     var seeded by rememberSaveable { mutableStateOf(false) }
@@ -851,6 +853,7 @@ private fun SequenceScreen(
         val loaded = store.settingsFlow.first()
         defaultDwell = loaded.dwellMs
         fadeMs = loaded.fadeMs
+        transition = loaded.transition
         currentColor = AndroidColor.rgb(loaded.red, loaded.green, loaded.blue)
         quickColors.clear()
         quickColors.addAll(jsonToPresets(loaded.presetColors))
@@ -895,7 +898,7 @@ private fun SequenceScreen(
         persistSequence()
         sendSequencePreview()
         if (player.playing) {
-            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
         }
     }
 
@@ -907,7 +910,7 @@ private fun SequenceScreen(
         persistSequence()
         sendSequencePreview()
         if (player.playing) {
-            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
         }
     }
 
@@ -926,7 +929,7 @@ private fun SequenceScreen(
         }
         Text("Color sequence", style = MaterialTheme.typography.titleSmall)
         Text(
-            "Play colors from the phone. Hold and fade come from the app, so the sequence " +
+            "Play colors from the phone. Hold and transition come from the app, so the sequence " +
                 "pauses if the link drops.",
             style = MaterialTheme.typography.bodySmall,
         )
@@ -1111,7 +1114,7 @@ private fun SequenceScreen(
                     persistSequence()
                     sendSequencePreview()
                     if (player.playing) {
-                        player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                        player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                     }
                 },
             )
@@ -1126,7 +1129,7 @@ private fun SequenceScreen(
                 persistSequence()
                 sendSequencePreview()
                 if (player.playing) {
-                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                 }
             }) {
                 Text("Use this hold for every step")
@@ -1150,23 +1153,62 @@ private fun SequenceScreen(
                 persistSequence()
                 sendSequencePreview()
                 if (player.playing) {
-                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                 }
             },
         )
+        Text("Transition between colors", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Transition.entries.forEach { option ->
+                val selected = transitionType == option
+                OutlinedButton(
+                    onClick = {
+                        transition = option.ordinal
+                        if (option != Transition.CUT && fadeMs <= 0) {
+                            fadeMs = 500
+                            scope.launch { store.setFade(fadeMs) }
+                        }
+                        scope.launch { store.setTransition(option.ordinal) }
+                        AppLog.d(TAG, "transition ${option.label} fade=$fadeMs")
+                        if (player.playing) {
+                            player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), option)
+                        }
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                    ),
+                ) {
+                    Text(option.label)
+                }
+            }
+        }
         LabeledSlider(
-            label = "Fade ${if (fadeMs <= 0) "off" else holdText(fadeMs)}",
+            label = if (transitionType == Transition.CUT || fadeMs <= 0) {
+                "Transition off"
+            } else {
+                "Transition ${holdText(fadeMs)}"
+            },
             value = fadeMs.toFloat(),
-            range = 0f..1000f,
-            enabled = true,
+            range = 0f..3000f,
+            enabled = transitionType != Transition.CUT,
             onChange = { fadeMs = it.toInt() },
             onFinished = {
-                AppLog.d(TAG, "fade $fadeMs")
+                AppLog.d(TAG, "transition ${transitionType.label} $fadeMs")
                 scope.launch { store.setFade(fadeMs) }
                 if (player.playing) {
-                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong())
+                    player.start(scope, sequence.toList(), player.currentIndex, fadeMs.toLong(), transitionType)
                 }
             },
+        )
+        Text(
+            "Crossfade blends the two colors in linear light. Gradual moves through the hue " +
+                "between them, which looks more like the strip's own gradual effects. Both are " +
+                "sent from the phone, so the smoothness is limited by Bluetooth.",
+            style = MaterialTheme.typography.bodySmall,
         )
         Button(
             onClick = {
@@ -1181,7 +1223,7 @@ private fun SequenceScreen(
                     )
                 } else {
                     AppLog.d(TAG, "sequence start, steps=${sequence.size}")
-                    player.toggle(scope, sequence.toList(), 0, fadeMs.toLong())
+                    player.toggle(scope, sequence.toList(), 0, fadeMs.toLong(), transitionType)
                 }
             },
             enabled = player.playing || (connected && sequence.isNotEmpty()),
@@ -1212,6 +1254,7 @@ private fun MoreScreen(
             MoreRow("Strip clock", "Timers need the strip's own clock") { onRoute(2) }
             MoreRow("Color correction", "Make the strip match what you pick") { onRoute(3) }
             MoreRow("Backup and restore", "Export or import your settings") { onRoute(5) }
+            MoreRow("Two-channel test", "Check if the receiver has two outputs") { onRoute(6) }
             MoreRow("Log", "Every frame the app sent") { onRoute(4) }
             HorizontalDivider()
             Text("Status: ${ble.status}", style = MaterialTheme.typography.bodySmall)
@@ -1223,6 +1266,7 @@ private fun MoreScreen(
         2 -> "Strip clock"
         3 -> "Color correction"
         5 -> "Backup and restore"
+        6 -> "Two-channel test"
         else -> "Log"
     }
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1240,6 +1284,7 @@ private fun MoreScreen(
                 2 -> ClockScreen(ble)
                 3 -> CalibrateScreen(ble, scope, store)
                 5 -> BackupScreen(scope, store)
+                6 -> TwoChannelTestScreen(ble)
                 else -> LogScreen()
             }
         }
@@ -1253,6 +1298,68 @@ private fun MoreRow(title: String, subtitle: String, onClick: () -> Unit) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             Text(subtitle, style = MaterialTheme.typography.bodySmall)
         }
+    }
+}
+
+@Composable
+private fun TwoChannelTestScreen(ble: BleManager) {
+    val connected = ble.connectedDevice != null
+    var note by remember { mutableStateOf("") }
+
+    fun sendTwo(first: Triple<Int, Int, Int>, second: Triple<Int, Int, Int>) {
+        val f1 = Commands.colorForLamp(first.first, first.second, first.third, 1)
+        val f2 = Commands.colorForLamp(second.first, second.second, second.third, 2)
+        AppLog.d(TAG, "two channel test lamp1=${Frame.hex(f1)} lamp2=${Frame.hex(f2)}")
+        ble.send(f1)
+        ble.send(f2)
+        note = "Sent lamp 1 and lamp 2. Look at both strips."
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Two-channel test", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "The stock app can address two lamps by appending a selector byte to the color frame. " +
+                "That only separates the strips if they are wired to two outputs. If both are on " +
+                "the same output they share the signal and will always match.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Button(
+            onClick = { sendTwo(Triple(255, 0, 0), Triple(0, 255, 0)) },
+            enabled = connected,
+        ) {
+            Text("Lamp 1 red, lamp 2 green")
+        }
+        Button(
+            onClick = { sendTwo(Triple(0, 255, 0), Triple(255, 0, 0)) },
+            enabled = connected,
+        ) {
+            Text("Lamp 1 green, lamp 2 red")
+        }
+        OutlinedButton(
+            onClick = {
+                val frame = Commands.colorForLamp(255, 255, 255, 3)
+                AppLog.d(TAG, "two channel test both=${Frame.hex(frame)}")
+                ble.send(frame)
+                note = "Sent white to both."
+            },
+            enabled = connected,
+        ) {
+            Text("Both white")
+        }
+        if (note.isNotEmpty()) {
+            Text(note, style = MaterialTheme.typography.bodySmall)
+        }
+        Text(
+            "Each press logs the exact frame in the Log tab. If both strips show the same color, " +
+                "the receiver has one output and a second controller is needed for different colors.",
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 

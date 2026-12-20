@@ -13,8 +13,9 @@ app is closed source and does not let you cycle a set of colors the way I wanted
   stops any running sequence
 - the 29 built in lighting modes, where the solid ones go through calibration
 - color sequence player: add the current RGB color or off, give each step its own
-  hold time (or set them all at once), add a fade between steps, tap a step to
-  recolor it on the wheel, and the app alternates them for you
+  hold time (or set them all at once), choose Cut, Crossfade or Gradual between
+  steps with a duration, tap a step to recolor it on the wheel, and the app
+  alternates them for you
 - editable quick colors, so the swatches are whatever colors you want, and a tap
   sets that color on the strip
 - a calibrate tab that measures the strip's channel balance and dim curve once.

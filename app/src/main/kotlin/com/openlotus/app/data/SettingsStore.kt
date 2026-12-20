@@ -28,6 +28,8 @@ data class Settings(
     val blue: Int = 0,
     val dwellMs: Int = 800,
     val fadeMs: Int = 0,
+    /** 0 cut, 1 crossfade, 2 gradual. */
+    val transition: Int = 0,
     val powerOn: Boolean = false,
     /** True once the user has set power from the app, so a fresh install does not send off. */
     val powerKnown: Boolean = false,
@@ -63,6 +65,7 @@ object Keys {
     val blue = intPreferencesKey("blue")
     val dwellMs = intPreferencesKey("dwell_ms")
     val fadeMs = intPreferencesKey("fade_ms")
+    val transition = intPreferencesKey("transition")
     val powerOn = booleanPreferencesKey("power_on")
     val modeCode = intPreferencesKey("mode_code")
     val sequenceJson = stringPreferencesKey("sequence_json")
@@ -121,9 +124,15 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun setFade(value: Int) {
-        val v = value.coerceIn(0, 1000)
+        val v = value.coerceIn(0, 3000)
         AppLog.d(TAG, "setFade $v")
         context.dataStore.edit { it[Keys.fadeMs] = v }
+    }
+
+    suspend fun setTransition(value: Int) {
+        val v = value.coerceIn(0, 2)
+        AppLog.d(TAG, "setTransition $v")
+        context.dataStore.edit { it[Keys.transition] = v }
     }
 
     suspend fun setPowerOn(value: Boolean) {
@@ -201,6 +210,7 @@ class SettingsStore(private val context: Context) {
         o.put("blue", s.blue)
         o.put("dwellMs", s.dwellMs)
         o.put("fadeMs", s.fadeMs)
+        o.put("transition", s.transition)
         o.put("powerOn", s.powerOn)
         o.put("powerKnown", s.powerKnown)
         o.put("modeCode", s.modeCode)
@@ -236,7 +246,8 @@ class SettingsStore(private val context: Context) {
             p[Keys.green] = o.optInt("green", 80).coerceIn(0, 255)
             p[Keys.blue] = o.optInt("blue", 0).coerceIn(0, 255)
             p[Keys.dwellMs] = o.optInt("dwellMs", 800).coerceIn(100, 60000)
-            p[Keys.fadeMs] = o.optInt("fadeMs", 0).coerceIn(0, 1000)
+            p[Keys.fadeMs] = o.optInt("fadeMs", 0).coerceIn(0, 3000)
+            p[Keys.transition] = o.optInt("transition", 0).coerceIn(0, 2)
             p[Keys.powerOn] = o.optBoolean("powerOn", false)
             p[Keys.modeCode] = o.optInt("modeCode", 0).coerceIn(0, 0xFF)
             p[Keys.sequenceJson] = o.optString("sequenceJson", "[]")
@@ -272,6 +283,7 @@ class SettingsStore(private val context: Context) {
             blue = prefs[Keys.blue] ?: 0,
             dwellMs = prefs[Keys.dwellMs] ?: 800,
             fadeMs = prefs[Keys.fadeMs] ?: 0,
+            transition = prefs[Keys.transition] ?: 0,
             powerOn = prefs[Keys.powerOn] ?: false,
             powerKnown = prefs.contains(Keys.powerOn),
             modeCode = prefs[Keys.modeCode] ?: 0,
