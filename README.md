@@ -3,50 +3,91 @@
 A small Android app for ELK-BLEDOM style BLE LED strips. I built it because the stock
 app is closed source and does not let you cycle a set of colors the way I wanted.
 
+Requires Android 8.0 (API 26) or newer and a phone with Bluetooth LE.
+
 ## What it does
 
-- scan and connect to ELK, ELK~, CLK-, XSL- and "LED LIGHT STRIP" devices
-- power on and off
-- brightness and effect speed
-- RGB sliders with a live preview
-- a color wheel that updates the strip as you drag, and a plain color or mode
-  stops any running sequence
-- the 29 built in lighting modes, where the solid ones go through calibration
-- color sequence player: add the current RGB color or off, give each step its own
-  hold time (or set them all at once), choose Cut, Crossfade or Gradual between
-  steps with a duration, tap a step to recolor it on the wheel, and the app
-  alternates them for you
-- editable quick colors, so the swatches are whatever colors you want, and a tap
-  sets that color on the strip
-- a calibrate tab that measures the strip's channel balance and dim curve once.
-  The app then works backwards from the color you pick, so the swatch, the
-  sequence and warm whites all come out the color you asked for, and it says when
-  a channel cannot reach a value
-- remembers your settings, quick colors and sequence between launches
-- export and import settings as a JSON file, so a reinstall does not lose
-  colors, sequence, timers or calibration
-- pushes power, brightness and the last color or effect when it reconnects, so
-  the strip comes back the way you left it
-- remembers the last strip and reconnects to it, including after a dropped link
-- clock sync and a timer tab that sets the strip's own on and off times, with a
-  weekday repeat, so they fire while the phone is away
-- a log tab that shows what the app sent, so you can troubleshoot without a cable
+- scan and connect to ELK, ELK~, ELK_, CLK-, XSL- and "LED LIGHT STRIP" devices
+- bottom navigation with Lights, Color, Sequence, Timers and More
+- power, brightness and effect speed
+- a color screen with a large swatch, a hue, saturation and brightness picker, RGB
+  sliders and quick colors; the swatch shows the color the strip can actually reach
+- the 29 built-in lighting modes. Solid ones are sent as calibrated color, animated
+  ones run inside the strip
+- color sequence player: add the current color or off, give each step a hold from
+  0.1 seconds to 60 seconds, choose Cut, Crossfade or Gradual between steps with a
+  duration up to 3 seconds, and select a step to recolor, change or remove it
+- calibration that measures the strip's channel balance and dim curve, then works
+  backwards from the color you pick. It offers test levels and a closest-match
+  option, and warns when a channel cannot reach the value you chose
+- two on/off timers with a weekday repeat, stored and run by the strip, with a
+  status card per timer and a readback check
+- the strip clock syncs automatically on connect and when the app returns to the
+  foreground, and whenever timers are sent
+- connection handling: keepalive reads, a write queue with backoff, automatic
+  reconnect that never gives up, a manual disconnect that stays disconnected, and
+  Reconnect last strip
+- settings, quick colors, sequence and timers persist between launches, and can be
+  exported and imported as a JSON file
+- a two-channel test for receivers with two driven outputs, to see whether two
+  strips can show different colors
+- a log screen with every frame the app sent
 
 No internet permission. The app talks to the strip and nothing else.
 
+## What works without the app
+
+Once a feature has been set, the strip keeps it. The phone does not need to stay
+connected unless the table says so.
+
+| Feature | With the phone away | Needs the app connected |
+| --- | --- | --- |
+| Power on or off | Stays as last set, and the strip's own timer can still change it | To toggle power |
+| Brightness | Stays as last set | To change brightness |
+| Solid color | Stays on the last color sent | To pick or change a color |
+| Built-in effects | Keep running in the strip's firmware | To start or change an effect |
+| Effect speed | Stays as last set, and running effects keep using it | To change speed |
+| On and off timers | Fire from the strip's own clock with the phone away | To set, edit or check them |
+| Strip clock | Keeps running, and drifts over time | To sync it accurately |
+| Color sequence | No. It is driven from the phone and pauses while the link is down | Always, for the whole run |
+| Calibration | No. It is applied by the app before each frame | For any corrected color |
+| Quick colors and backup | App data only | Always |
+| Two-channel test | No | Always |
+| Music or mic rhythm | Not implemented here | Not implemented here |
+
+Two things follow from this and are worth knowing:
+
+- The strip does not report its current color. When the app reconnects it pushes the
+  saved color, brightness and power, rather than reading what the strip is showing.
+- A sequence stops if the app is killed. The strip then stays on the last frame the
+  sequence sent, not on the color from the Color screen.
+
 ## Status
 
-Early, but the main frames are checked on real hardware. On an ELK-BLEDDM D7
-the stock dialect worked for power, color, brightness, modes and speed, and the
-legacy dialect worked too, so both are in. Plaintext frames were enough, no
-encryption needed. The strip's own on/off timer was confirmed too, so the timer
-tab stays. Details in docs/PROTOCOL.md.
+Early, but the main frames are checked on real hardware. On an ELK-BLEDDM D7 the
+stock dialect worked for power, color, brightness, modes and speed, and the legacy
+dialect worked too, so both are in. Plaintext frames were enough, no encryption
+needed. The strip's own on/off timers were confirmed, so the timer screen stays.
+Details in docs/PROTOCOL.md.
 
-Still out of the UI: pin order has no effect on this unit, and mic mode only
-drives phone audio streaming. The old claim that the color temperature frame is
-not a warm/cold control came from the community frame, which the stock app does
-not use, so warm/cold needs a retest before it is written off. Laser controls are
-untested.
+The command values, payloads and frame builder were also checked against the stock
+app, LotusLampX 5.22.07, with REA and JADX. The connected frames this app sends for
+power, color, brightness, mode, clock and the on/off timers match the stock app byte
+for byte.
+
+Still open or unverified:
+
+- warm and cold white were tested with the community frame, which the stock app does
+  not use, so they need a retest with the stock frame before being written off
+- pin order has no effect on this unit
+- mic mode in the stock app is phone audio streaming, not a microphone on the strip,
+  and this app does not implement music or mic rhythm yet
+- laser controls are untested
+- the two-channel lamp selector is implemented as a test only. It needs a receiver
+  with two separately driven outputs, and that is not confirmed on this unit
+- the higher mode blocks (0x9D and up, 0xC1 and up, 0xE1 and up) are unverified
+- there is no runtime capture of the stock app against this strip. Everything beyond
+  the hardware checks above is static evidence
 
 ## Build
 
@@ -73,11 +114,6 @@ Locally you need JDK 17 and the Android SDK:
 ```
 
 The APK lands in app/build/outputs/apk/debug/.
-
-## Notes
-
-The strips have no firmware sequence mode as far as I could find, so the color
-sequence is driven from the phone. Keep the app open while it runs.
 
 ## Credits
 
