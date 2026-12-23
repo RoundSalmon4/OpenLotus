@@ -96,6 +96,10 @@ import kotlin.math.roundToInt
 
 private const val TAG = "ui"
 
+// The stock app spaces timer frames one second apart. Writing them back to back
+// leaves only the second timer on the strip.
+private const val TIMER_WRITE_GAP_MS = 1000L
+
 private fun defaultPresetList() = listOf(
     AndroidColor.rgb(255,0,0),
     AndroidColor.rgb(0,255,0),
@@ -224,9 +228,10 @@ fun OpenLotusApp() {
         }
     }
 
-    // Resend the strip clock and both timers on every reconnect, from app scope
-    // so it does not depend on which tab happens to be composed. Disabled timers
-    // are sent too, so a timer switched off in the app is cleared on the strip.
+    // The strip only takes one timer reliably when frames are spaced. The stock
+    // app waits a second after the clock and then sends timers a second apart,
+    // otherwise the second write replaces the first. Keep that spacing here or
+    // the off timer (sent second) is the only one that sticks.
     LaunchedEffect(connectedDevice) {
         val manager = ble ?: return@LaunchedEffect
         if (connectedDevice == null) return@LaunchedEffect
@@ -245,7 +250,11 @@ fun OpenLotusApp() {
             )
         )
         if (s.timerKnown) {
+            delay(TIMER_WRITE_GAP_MS)
+            AppLog.d(TAG, "reconnect resend on timer")
             manager.send(Commands.schedule(s.timerOnHour, s.timerOnMinute, 0, 0, weeksWithEnable(s.timerOnEnabled, s.timerOnWeeks)))
+            delay(TIMER_WRITE_GAP_MS)
+            AppLog.d(TAG, "reconnect resend off timer")
             manager.send(Commands.schedule(s.timerOffHour, s.timerOffMinute, 0, 1, weeksWithEnable(s.timerOffEnabled, s.timerOffWeeks)))
         } else {
             // No stored timer state, for example right after a fresh install.
@@ -2420,6 +2429,8 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     // Send the timer frames shortly after the last change. Debounced rather than
     // throttled so the final slider value always lands. The clock is sent on
     // connect, on foreground and from the button, not on every slider tick.
+    // Timers are spaced one second apart like the stock app, otherwise the
+    // strip keeps only the last one (the off timer) and the on timer is lost.
     fun sendTimers() {
         if (!connected) return
         timerJob?.cancel()
@@ -2432,6 +2443,7 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
             // Send both every time. A disabled timer must reach the strip too,
             // otherwise toggling it off would leave the old enabled timer there.
             ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
+            delay(TIMER_WRITE_GAP_MS)
             ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
             stampSent()
         }
@@ -2453,6 +2465,9 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
     // readback is about this timer, which the strip only returns one at a time.
     fun verifyTimer(on: Boolean) {
         if (!connected) return
+        // A queued timer change could write right after this check and confuse
+        // the readback, so cancel it and verify the current values.
+        timerJob?.cancel()
         val hour = if (on) onHour else offHour
         val minute = if (on) onMinute else offMinute
         val enabled = if (on) onEnabled else offEnabled
@@ -2544,19 +2559,24 @@ private fun TimerScreen(ble: BleManager, scope: CoroutineScope, store: SettingsS
                     "send timers on=$onEnabled $onHour:$onMinute w=$onWeeks " +
                         "off=$offEnabled $offHour:$offMinute w=$offWeeks",
                 )
-                ble.send(
-                    Commands.systemTime(
-                        now.get(Calendar.HOUR_OF_DAY),
-                        now.get(Calendar.MINUTE),
-                        now.get(Calendar.SECOND),
-                        weekday,
+                timerJob?.cancel()
+                timerJob = scope.launch {
+                    ble.send(
+                        Commands.systemTime(
+                            now.get(Calendar.HOUR_OF_DAY),
+                            now.get(Calendar.MINUTE),
+                            now.get(Calendar.SECOND),
+                            weekday,
+                        )
                     )
-                )
-                ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
-                ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
-                stampSent()
-                persistTimer(true)
-                persistTimer(false)
+                    delay(TIMER_WRITE_GAP_MS)
+                    ble.send(Commands.schedule(onHour, onMinute, 0, 0, weeksWithEnable(onEnabled, onWeeks)))
+                    delay(TIMER_WRITE_GAP_MS)
+                    ble.send(Commands.schedule(offHour, offMinute, 0, 1, weeksWithEnable(offEnabled, offWeeks)))
+                    stampSent()
+                    persistTimer(true)
+                    persistTimer(false)
+                }
             },
             enabled = connected,
         ) {
