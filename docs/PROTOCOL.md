@@ -189,6 +189,14 @@ by reading the command characteristic and parsing the same `7E 08 82 ...` frame.
 The stock app also has the 6 slot multi timer above, used by this ELK family in
 its own code. This app still uses the two single timers because multi timer
 support has not been exercised on this strip.
+
+The stock app spaces timer writes: `deviceSetTimingArray` sends the clock, waits a
+second, then posts each timer one second apart (`i * 1000 ms`). Writing the on
+timer and off timer back to back let the strip keep only the second one, so the
+off timer stuck and the on timer never fired when the phone was away. The app now
+uses the same spacing, a second between the clock and timers and between each
+timer frame.
+
 Confirmed on hardware: an on timer and an off timer both fired to the minute. The
 individual weekday bits are still unverified, the test used every day.
 
